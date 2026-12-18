@@ -98,7 +98,7 @@ export const ANIM_MANIFEST = {
         "./assets/animations/sit/02.png",
         "./assets/animations/sit/03.png"
       ],
-      "fps": 2.5,
+      "fps": 2.8,
       "loop": false,
       "duration": 14000,
       "holdLast": true
@@ -110,7 +110,7 @@ export const ANIM_MANIFEST = {
         "./assets/animations/stretch/02.png",
         "./assets/animations/stretch/03.png"
       ],
-      "fps": 2,
+      "fps": 2.4,
       "loop": false,
       "duration": 2600,
       "holdLast": false
@@ -121,7 +121,7 @@ export const ANIM_MANIFEST = {
         "./assets/animations/calm/01.png",
         "./assets/animations/calm/02.png"
       ],
-      "fps": 2.2,
+      "fps": 2.6,
       "loop": false,
       "duration": 4200,
       "holdLast": false
@@ -132,7 +132,7 @@ export const ANIM_MANIFEST = {
         "./assets/animations/coat/01.png",
         "./assets/animations/coat/02.png"
       ],
-      "fps": 2.2,
+      "fps": 2.6,
       "loop": false,
       "duration": 4200,
       "holdLast": false
@@ -143,7 +143,7 @@ export const ANIM_MANIFEST = {
         "./assets/animations/soft/01.png",
         "./assets/animations/soft/02.png"
       ],
-      "fps": 2.2,
+      "fps": 2.6,
       "loop": false,
       "duration": 4000,
       "holdLast": false
@@ -219,7 +219,7 @@ export const ANIM_MANIFEST = {
         "./assets/animations/shy/02.png",
         "./assets/animations/shy/03.png"
       ],
-      "fps": 2.8,
+      "fps": 3,
       "loop": false,
       "duration": 3000,
       "holdLast": false
@@ -281,7 +281,7 @@ export const ANIM_MANIFEST = {
         "./assets/animations/calm/01.png",
         "./assets/animations/calm/02.png"
       ],
-      "fps": 2,
+      "fps": 2.6,
       "loop": false,
       "duration": 4200,
       "holdLast": false
@@ -296,7 +296,7 @@ export const ANIM_MANIFEST = {
         "./assets/animations/look/02.png",
         "./assets/animations/soft/01.png"
       ],
-      "fps": 2.5,
+      "fps": 3,
       "loop": false,
       "duration": 3600,
       "holdLast": false
@@ -312,7 +312,7 @@ export const ANIM_MANIFEST = {
         "./assets/animations/breathe/02.png",
         "./assets/animations/soft/01.png"
       ],
-      "fps": 2,
+      "fps": 2.4,
       "loop": false,
       "duration": 4000,
       "holdLast": false
@@ -344,7 +344,7 @@ export const ANIM_MANIFEST = {
         "./assets/animations/smile/02.png",
         "./assets/animations/soft/01.png"
       ],
-      "fps": 3,
+      "fps": 3.4,
       "loop": false,
       "duration": 3200,
       "holdLast": false
@@ -358,7 +358,7 @@ export const ANIM_MANIFEST = {
         "./assets/animations/crouch/02.png",
         "./assets/animations/crouch/03.png"
       ],
-      "fps": 2.2,
+      "fps": 2.6,
       "loop": false,
       "duration": 14000,
       "holdLast": true
@@ -371,7 +371,7 @@ export const ANIM_MANIFEST = {
         "./assets/animations/crouch/03.png",
         "./assets/animations/crouch/04.png"
       ],
-      "fps": 2.5,
+      "fps": 2.8,
       "loop": false,
       "duration": 12000,
       "holdLast": true
@@ -384,7 +384,7 @@ export const ANIM_MANIFEST = {
         "./assets/animations/lie/03.png",
         "./assets/animations/lie/04.png"
       ],
-      "fps": 2,
+      "fps": 2.3,
       "loop": false,
       "duration": 16000,
       "holdLast": true
@@ -396,10 +396,82 @@ export const ANIM_MANIFEST = {
         "./assets/animations/prone/02.png",
         "./assets/animations/prone/03.png"
       ],
-      "fps": 2.2,
+      "fps": 2.4,
       "loop": false,
       "duration": 14000,
       "holdLast": true
+    },
+    "stargaze": {
+      "frames": [
+        "./assets/animations/calm/00.png",
+        "./assets/animations/look/00.png",
+        "./assets/animations/soft/01.png",
+        "./assets/animations/look/02.png",
+        "./assets/animations/calm/01.png",
+        "./assets/animations/soft/02.png",
+        "./assets/animations/breathe/02.png"
+      ],
+      "fps": 2.2,
+      "loop": false,
+      "duration": 5200,
+      "holdLast": false
+    },
+    "hum": {
+      "frames": [
+        "./assets/animations/smile/01.png",
+        "./assets/animations/nod/01.png",
+        "./assets/animations/sway/01.png",
+        "./assets/animations/smile/02.png",
+        "./assets/animations/nod/03.png",
+        "./assets/animations/soft/01.png"
+      ],
+      "fps": 2.8,
+      "loop": false,
+      "duration": 3800,
+      "holdLast": false
+    },
+    "fidget": {
+      "frames": [
+        "./assets/animations/sway/00.png",
+        "./assets/animations/sway/01.png",
+        "./assets/animations/sway/02.png",
+        "./assets/animations/look/02.png",
+        "./assets/animations/sway/03.png",
+        "./assets/animations/sway/04.png"
+      ],
+      "fps": 3,
+      "loop": false,
+      "duration": 2400,
+      "holdLast": false
+    },
+    "cheer": {
+      "frames": [
+        "./assets/animations/wave/00.png",
+        "./assets/animations/wave/01.png",
+        "./assets/animations/wave/02.png",
+        "./assets/animations/wave/03.png",
+        "./assets/animations/smile/02.png",
+        "./assets/animations/smile/03.png",
+        "./assets/animations/soft/01.png"
+      ],
+      "fps": 3.8,
+      "loop": false,
+      "duration": 2800,
+      "holdLast": false
+    },
+    "doze": {
+      "frames": [
+        "./assets/animations/soft/00.png",
+        "./assets/animations/nod/02.png",
+        "./assets/animations/breathe/01.png",
+        "./assets/animations/nod/04.png",
+        "./assets/animations/breathe/02.png",
+        "./assets/animations/soft/01.png"
+      ],
+      "fps": 2,
+      "loop": false,
+      "duration": 4200,
+      "holdLast": false
     },
     "back": {
       "frames": [

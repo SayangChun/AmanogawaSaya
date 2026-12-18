@@ -321,8 +321,38 @@
 .act-peek .pet-body,
 .act-yawn .pet-body,
 .act-greet .pet-body,
-.act-rest .pet-body {
+.act-rest .pet-body,
+.act-stargaze .pet-body,
+.act-hum .pet-body,
+.act-fidget .pet-body,
+.act-cheer .pet-body,
+.act-doze .pet-body {
   animation: body-idle 3.2s ease-in-out infinite;
+}
+
+/* 新增组合动作的体态补充：让「轻哼 / 小动作 / 欢呼 / 仰望 / 打盹」各有各的节奏 */
+.act-stargaze .pet-body {
+  animation: body-breathe 4.6s ease-in-out infinite;
+}
+
+.act-hum .pet-body {
+  animation: body-sway-soft 1.3s ease-in-out infinite;
+}
+
+.act-fidget .pet-body {
+  animation: body-sway-soft 0.9s ease-in-out infinite;
+}
+
+.act-cheer .pet-body {
+  animation: body-walk-soft 0.42s ease infinite;
+}
+
+.act-cheer .pet-shadow {
+  animation: shadow-walk 0.42s ease-in-out infinite;
+}
+
+.act-doze .pet-body {
+  animation: body-breathe 3.6s ease-in-out infinite;
 }
 
 /* Soft bounce on giggle — coordinates with smile/bounce frames */

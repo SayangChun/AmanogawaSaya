@@ -13,18 +13,18 @@ const WALK_SPEED_MAX = 112;
  * Roam planner cadence — she takes a small walk now and then, but not
  * constantly. Mean check ≈ 31s; walks stay short (a few seconds each).
  */
-const ROAM_MIN_MS = 20000;
-const ROAM_MAX_MS = 42000;
+const ROAM_MIN_MS = 16000;
+const ROAM_MAX_MS = 32000;
 /** chance to actually start a roam when timer fires */
-const ROAM_CHANCE = 0.45;
+const ROAM_CHANCE = 0.5;
 /**
  * Among roams: probability of walk (window translates) vs hop (in place).
  * Slight preference for walk so she visibly moves, hops keep it varied.
  */
-const WALK_VS_HOP = 0.58;
+const WALK_VS_HOP = 0.62;
 /** min / max walk duration (ms) when planner starts a walk */
-const WALK_MS_MIN = 2600;
-const WALK_MS_MAX = 5200;
+const WALK_MS_MIN = 2800;
+const WALK_MS_MAX = 5000;
 /** keep a small safety margin so the pet does not press into the edge */
 const EDGE_MARGIN_PX = 16;
 /** minimum room required to start a walk in a direction */
@@ -48,6 +48,9 @@ const CALM_FOR_ROAM = new Set([
   "think",
   "giggle",
   "yawn",
+  "hum",
+  "fidget",
+  "stargaze",
 ]);
 // crouch / lie / prone / sit / rest intentionally omitted — low postures stay put
 

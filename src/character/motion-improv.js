@@ -21,15 +21,15 @@ import { moodGroupBias } from "./mood.js";
  */
 export const IMPROV_GROUPS = {
   /** 观察系：安静地看 / 想 / 警觉 */
-  observe: ["look", "peek", "think", "calm", "alert"],
+  observe: ["look", "peek", "think", "calm", "alert", "stargaze"],
   /** 温度系：带情绪的小表情 */
-  warm: ["smile", "soft", "nod", "giggle", "coat"],
+  warm: ["smile", "soft", "nod", "giggle", "coat", "hum"],
   /** 活跃系：动起来 */
-  active: ["hop", "bounce", "sway", "stretch", "wave"],
+  active: ["hop", "bounce", "sway", "stretch", "wave", "fidget", "cheer"],
   /** 低位系：坐下 / 蹲 / 躺 */
   low: ["sit", "crouch", "lie", "prone", "rest"],
   /** 困倦系：夜间高权重 */
-  sleepy: ["yawn", "breathe"],
+  sleepy: ["yawn", "breathe", "doze"],
   /** 害羞系：情绪驱动 */
   shy: ["shy"],
   /** 庆祝系：情绪驱动 */
@@ -37,9 +37,9 @@ export const IMPROV_GROUPS = {
 };
 
 /** 开场步（多步链的第一格） */
-const OPENERS = ["look", "peek", "think", "alert", "nod"];
+const OPENERS = ["look", "peek", "think", "alert", "nod", "hum"];
 /** 收尾步（最后收住的一格） */
-const TAILS = ["smile", "soft", "nod", "calm", "breathe"];
+const TAILS = ["smile", "soft", "nod", "calm", "breathe", "hum"];
 /** 微插入池（链中随机位置插一帧小动作） */
 const MICROS = ["nod", "look", "smile"];
 
@@ -142,6 +142,7 @@ export const SCENE_BIAS = {
  * @property {string} [scene] 场景 id（查 SCENE_BIAS）
  * @property {SceneBias} [sceneBias] 直接给偏置（优先于 scene）
  * @property {boolean} [allowLowPose] 是否允许低位姿态
+ * @property {string[]} [recent] 最近播过的动作（防重复：尽量不连着选同一个）
  * @property {() => number} [rng] 随机源（默认 Math.random）
  */
 
@@ -189,8 +190,8 @@ function groupWeights(ctx, bias) {
   const w = {
     observe: 1,
     warm: 1,
-    active: 1,
-    low: 0.8,
+    active: 1.15,
+    low: 0.75,
     sleepy: 0.7,
     // 情绪浮现组：基础 1，由情绪乘子抬升 / 归零（乘 0 恒为 0 的坑）
     shy: 1,
@@ -260,19 +261,13 @@ function groupWeights(ctx, bias) {
 }
 
 /**
- * 从分组里按权重挑一个主步动作。
+ * 按组权重挑一个主步动作（不考虑防重复）。
  * @param {ImprovCtx} ctx
  * @param {SceneBias} bias
  * @returns {string | null}
  */
-function pickMainAction(ctx, bias) {
+function pickWeightedMain(ctx, bias) {
   const rng = rngOf(ctx);
-
-  // 白名单直选（菜单姿势类）
-  if (bias.restrictTo?.length) {
-    return pickFrom(bias.restrictTo, ctx);
-  }
-
   const weights = groupWeights(ctx, bias).filter(
     ([group]) => (IMPROV_GROUPS[group] || []).some((a) => actionExists(a, ctx)),
   );
@@ -286,6 +281,34 @@ function pickMainAction(ctx, bias) {
     if (r <= 0) return pickFrom(IMPROV_GROUPS[group], ctx);
   }
   return pickFrom(IMPROV_GROUPS.observe, ctx);
+}
+
+/**
+ * 从分组里按权重挑一个主步动作；`ctx.recent` 里的动作尽量避开（最多重摇 4 次）。
+ * @param {ImprovCtx} ctx
+ * @param {SceneBias} bias
+ * @returns {string | null}
+ */
+function pickMainAction(ctx, bias) {
+  const recent = Array.isArray(ctx.recent) ? ctx.recent : [];
+
+  // 白名单直选（菜单姿势类 / 碎碎念动作预告）
+  if (bias.restrictTo?.length) {
+    const usable = bias.restrictTo.filter((a) => actionExists(a, ctx));
+    if (!usable.length) return null;
+    const fresh = recent.length ? usable.filter((a) => !recent.includes(a)) : usable;
+    const pool = fresh.length ? fresh : usable;
+    return pool[Math.floor(rngOf(ctx)() * pool.length)];
+  }
+
+  let fallback = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const pick = pickWeightedMain(ctx, bias);
+    if (!pick) return pick;
+    fallback = fallback || pick;
+    if (!recent.includes(pick)) return pick;
+  }
+  return fallback;
 }
 
 /**
@@ -329,7 +352,12 @@ function naturalFrameMs(action, ctx) {
  */
 function mainHoldBase(action, ctx) {
   let base;
-  if (IMPROV_GROUPS.low.includes(action)) base = 3400;
+  if (action === "stargaze") base = 3000;
+  else if (action === "hum") base = 2400;
+  else if (action === "doze") base = 3000;
+  else if (action === "fidget") base = 1700;
+  else if (action === "cheer") base = 1900;
+  else if (IMPROV_GROUPS.low.includes(action)) base = 3400;
   else if (IMPROV_GROUPS.sleepy.includes(action)) base = 2800;
   else if (IMPROV_GROUPS.active.includes(action)) base = 1600;
   else if (action === "shy" || action === "celebrate") base = 1800;
@@ -383,17 +411,21 @@ export function improvChain(ctx = {}) {
   let tail = null;
   if (restricted) {
     if (rng() < 0.5) tail = pickFrom(TAILS, ctx);
-  } else if (roll < 0.5) {
+  } else if (roll < 0.34) {
     // 单步：一个完整动作 + 一点停留，干净利落
-  } else if (roll < 0.82) {
+  } else if (roll < 0.76) {
     // 双步：起+主 或 主+尾
     if (rng() < 0.5) opener = pickFrom(OPENERS, ctx);
     else tail = pickFrom(TAILS, ctx);
   } else {
-    // 三步（少数：小动作连招）
+    // 三步（小动作连招，比原来更常见）
     opener = pickFrom(OPENERS, ctx);
     tail = pickFrom(TAILS, ctx);
   }
+
+  // 开场 / 收尾不要和主步撞同一个动作（否则看起来像卡帧）
+  if (opener === main) opener = null;
+  if (tail === main || tail === opener) tail = null;
 
   /** @type {ChainStep[]} */
   const chain = [];
@@ -413,10 +445,10 @@ export function improvChain(ctx = {}) {
     chain.push({ action: tail, holdMs: jitterHold(tailBase * pace * holdMod, 0.25, rng) });
   }
 
-  // 微插入：22% 概率在链中随机位置插一帧小动作（仅多步链）
-  if (chain.length >= 2 && rng() < 0.22) {
+  // 微插入：30% 概率在链中随机位置插一帧小动作（仅多步链）
+  if (chain.length >= 2 && rng() < 0.3) {
     const micro = pickFrom(MICROS, ctx);
-    if (micro) {
+    if (micro && micro !== main) {
       const at = 1 + Math.floor(rng() * chain.length);
       chain.splice(at, 0, { action: micro, holdMs: jitterHold(800 * pace, 0.3, rng) });
     }
@@ -443,18 +475,19 @@ export function improvChain(ctx = {}) {
 /**
  * idle 微动作专用入口（motion.tickIdle 的 improvFidget 钩子）。
  * 返回 null 表示这次不即兴、走默认单动作轮换。
- * @param {{ timeBucket?: string, zoneId?: string | null, affinity?: number, mood?: ImprovCtx["mood"], chance?: number, rng?: () => number, catalog?: ImprovCtx["catalog"] }} [opts]
+ * @param {{ timeBucket?: string, zoneId?: string | null, affinity?: number, mood?: ImprovCtx["mood"], recent?: string[], chance?: number, rng?: () => number, catalog?: ImprovCtx["catalog"] }} [opts]
  * @returns {ChainStep[] | null}
  */
 export function improvFidget(opts = {}) {
   const rng = typeof opts.rng === "function" ? opts.rng : Math.random;
-  const chance = Number.isFinite(opts.chance) ? Number(opts.chance) : 0.55;
+  const chance = Number.isFinite(opts.chance) ? Number(opts.chance) : 0.8;
   if (rng() >= chance) return null;
   return improvChain({
     timeBucket: opts.timeBucket,
     zoneId: opts.zoneId || undefined,
     affinity: opts.affinity,
     mood: opts.mood,
+    recent: opts.recent,
     rng,
     catalog: opts.catalog,
   });
