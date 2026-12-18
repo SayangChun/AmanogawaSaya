@@ -13,6 +13,24 @@ contextBridge.exposeInMainWorld("petApi", {
   setDragging: (dragging) => {
     ipcRenderer.send("pet:set-dragging", dragging);
   },
+  /** 松手：把拖拽末速度交给物理层（抛掷 / 重力下落 / 落地）。 */
+  releaseDrag: (velocity) => {
+    ipcRenderer.send("pet:release-drag", {
+      vx: Number(velocity?.vx) || 0,
+      vy: Number(velocity?.vy) || 0,
+    });
+  },
+  /** 地面水平行走（主进程驱动窗口位移）。 */
+  walk: (opts) => ipcRenderer.invoke("pet:walk", opts),
+  walkStop: () => ipcRenderer.send("pet:walk-stop"),
+  /** 物理/行走事件：land / bounce / wall / walk-end */
+  onMotionEvent: (handler) => {
+    const listener = (_event, ev) => handler(ev);
+    ipcRenderer.on("pet:motion", listener);
+    return () => ipcRenderer.removeListener("pet:motion", listener);
+  },
+  /** 全局光标屏幕坐标（视线/朝向跟随鼠标） */
+  cursor: () => ipcRenderer.invoke("pet:cursor"),
   bounds: () => ipcRenderer.invoke("pet:bounds"),
   workArea: () => ipcRenderer.invoke("pet:work-area"),
   /** 系统输入空闲秒数（powerMonitor.getSystemIdleTime；不可用时 null） */

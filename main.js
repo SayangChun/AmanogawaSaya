@@ -14,9 +14,12 @@ const {
 const path = require("node:path");
 const fs = require("node:fs");
 const { createMemoryStore } = require("./src/memory/memory-store.js");
+const { createWindowMotion } = require("./src/window-motion.js");
 
 /** @type {BrowserWindow | null} */
 let mainWindow = null;
+/** @type {ReturnType<typeof createWindowMotion> | null} */
+let windowMotion = null;
 /** @type {Tray | null} */
 let tray = null;
 let isQuitting = false;
@@ -323,6 +326,8 @@ function setMode(
   };
   mainWindow.setBounds(bounds, animate);
   savePersistedBounds(bounds, { immediate: true });
+  // 窗口尺寸变了（高度变化会让底边位置变化）：让物理层重新对齐地面
+  windowMotion?.sync?.();
   return { mode, dockPlacement: nextPlacement, ...bounds };
 }
 
@@ -417,6 +422,21 @@ function createWindow() {
   mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   mainWindow.setAlwaysOnTop(true, "screen-saver");
   mainWindow.loadFile(path.join(__dirname, "index.html"));
+
+  // 窗口物理：拖拽抛掷 / 重力落地 / 边缘反弹 / 地面行走
+  windowMotion = createWindowMotion({
+    getBounds: () => (mainWindow ? mainWindow.getBounds() : null),
+    setBounds: (b) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.setBounds(b, false);
+    },
+    getWorkArea: (bounds) => screen.getDisplayMatching(bounds).workArea,
+    onMoved: (b) => savePersistedBounds(b),
+    onEvent: (ev) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send("pet:motion", ev);
+      }
+    },
+  });
 
   mainWindow.once("ready-to-show", () => {
     mainWindow?.showInactive();
@@ -585,13 +605,49 @@ if (!app.requestSingleInstanceLock()) {
       }
     });
 
-  /** Relative move — fire-and-forget path preferred for drag smoothness. */
+  /** Relative move — drag path goes through the physics controller. */
   ipcMain.on("pet:move-by", (_e, delta) => {
-    moveWindowBy(Number(delta?.dx), Number(delta?.dy));
+    const dx = Number(delta?.dx);
+    const dy = Number(delta?.dy);
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+    if (windowDragging && windowMotion) {
+      windowMotion.dragMove(dx, dy);
+      return;
+    }
+    moveWindowBy(dx, dy);
   });
 
   ipcMain.on("pet:set-dragging", (_e, dragging) => {
     setWindowDragging(dragging);
+    if (dragging) windowMotion?.dragStart();
+    else windowMotion?.dragEnd();
+  });
+
+  /** 松手：把拖拽末速度交给物理层（抛掷 / 自由落体 / 落地）。 */
+  ipcMain.on("pet:release-drag", (_e, velocity) => {
+    windowMotion?.release({
+      vx: Number(velocity?.vx) || 0,
+      vy: Number(velocity?.vy) || 0,
+    });
+  });
+
+  /** 地面行走：主进程驱动窗口位移，结束/到边通过 pet:motion 通知。 */
+  ipcMain.handle("pet:walk", (_e, opts) => {
+    if (!windowMotion) return { ok: false, reason: "no-motion" };
+    return windowMotion.walk(opts && typeof opts === "object" ? opts : {});
+  });
+
+  ipcMain.on("pet:walk-stop", () => {
+    windowMotion?.stopWalk("stopped");
+  });
+
+  /** 全局光标屏幕坐标：让她的视线/朝向跟随桌面上的鼠标。 */
+  ipcMain.handle("pet:cursor", () => {
+    try {
+      return screen.getCursorScreenPoint();
+    } catch {
+      return null;
+    }
   });
 
   ipcMain.handle("pet:bounds", () => mainWindow?.getBounds() ?? null);

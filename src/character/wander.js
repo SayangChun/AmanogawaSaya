@@ -1,14 +1,14 @@
 /**
- * 自主漫游：播放 walk 时同步移动 Electron 窗口位置。
- * hop / bounce 为原地小跳，不平移窗口。
+ * 自主漫游（VPet 式桌面行走）：
+ *  - 只在地面（工作区底边）做水平行走，不再“爬墙 / 空中平移”；
+ *  - 窗口位移由主进程物理层驱动（pet:walk），带起步/停止缓动、走到屏幕边缘自动停；
+ *  - 这里只负责「什么时候走、往哪走、配什么动画」，以及收到 walk-end 后的收尾。
+ *  - hop 为原地小跳，不移动窗口。
  */
 
 /** px per second while walking (screen space) */
-const WALK_SPEED = 72;
-/** px per second of a vertical (straight climb / descend) walk */
-const WALK_VERT_SPEED = 48;
-/** chance an open-space walk goes vertical (climb / descend) instead of level */
-const VERT_WALK_CHANCE = 0.35;
+const WALK_SPEED_MIN = 78;
+const WALK_SPEED_MAX = 112;
 /**
  * Roam planner cadence — she takes a small walk now and then, but not
  * constantly. Mean check ≈ 31s; walks stay short (a few seconds each).
@@ -21,12 +21,14 @@ const ROAM_CHANCE = 0.45;
  * Among roams: probability of walk (window translates) vs hop (in place).
  * Slight preference for walk so she visibly moves, hops keep it varied.
  */
-const WALK_VS_HOP = 0.55;
+const WALK_VS_HOP = 0.58;
 /** min / max walk duration (ms) when planner starts a walk */
-const WALK_MS_MIN = 3200;
-const WALK_MS_MAX = 5600;
+const WALK_MS_MIN = 2600;
+const WALK_MS_MAX = 5200;
 /** keep a small safety margin so the pet does not press into the edge */
-const EDGE_MARGIN_PX = 18;
+const EDGE_MARGIN_PX = 16;
+/** minimum room required to start a walk in a direction */
+const MIN_ROOM_PX = 24;
 
 /**
  * Actions that may auto-roam (zone may favor look/alert — must not hard-block roam).
@@ -53,6 +55,7 @@ const CALM_FOR_ROAM = new Set([
  * @typedef {{
  *   motion: {
  *     play: (id: string, opts?: object) => void,
+ *     playBehavior?: (id: string, opts?: object) => void,
  *     getAction: () => string,
  *     setFacing: (dir: "left"|"right"|number) => void,
  *     setContext?: (ctx: string) => void,
@@ -61,7 +64,9 @@ const CALM_FOR_ROAM = new Set([
  *     lockFor?: (ms: number) => void,
  *     getFacing?: () => string,
  *   },
- *   moveBy: (delta: { dx: number, dy: number }) => void,
+ *   walk?: (opts: { dir: number, speed: number, duration: number }) =>
+ *     Promise<{ ok?: boolean, reason?: string } | null> | { ok?: boolean, reason?: string } | null,
+ *   walkStop?: () => void,
  *   getBounds?: () => Promise<{ x: number, y: number, width: number, height: number } | null>,
  *   getWorkArea?: () => Promise<{ x: number, y: number, width: number, height: number } | null>,
  *   getRoamBias?: (opts?: { ensureFresh?: boolean }) => Promise<{
@@ -81,7 +86,8 @@ const CALM_FOR_ROAM = new Set([
 export function createWanderController(deps) {
   const {
     motion,
-    moveBy,
+    walk,
+    walkStop,
     getBounds,
     getWorkArea,
     getRoamBias,
@@ -95,18 +101,8 @@ export function createWanderController(deps) {
 
   let enabled = true;
   let roamTimer = null;
-  /** @type {number | null} */
-  let rafId = null;
-  let lastTick = 0;
-  /** @type {null | { vx: number, vy: number, until: number, kind: string }} */
-  let locomotion = null;
-  /**
-   * Sub-pixel remainder for screen movement.
-   * Window bounds are integers; without accumulation, high-refresh displays
-   * (dx ≈ 0.3–0.5 px/frame) round every step back to zero and never move.
-   */
-  let moveCarryX = 0;
-  let moveCarryY = 0;
+  /** 是否正由本控制器发起行走（用于打断时通知主进程停步） */
+  let walking = false;
 
   function clearRoamTimer() {
     if (roamTimer) {
@@ -115,37 +111,12 @@ export function createWanderController(deps) {
     }
   }
 
-  function stopRaf() {
-    if (rafId != null) {
-      cancelAnimationFrame(rafId);
-      rafId = null;
+  function requestWalkStop() {
+    try {
+      walkStop?.();
+    } catch {
+      /* ignore */
     }
-    lastTick = 0;
-  }
-
-  function stopLocomotion() {
-    locomotion = null;
-    moveCarryX = 0;
-    moveCarryY = 0;
-    stopRaf();
-  }
-
-  /**
-   * Apply velocity over dt, flushing only whole pixels so the OS window moves.
-   * @param {number} dt seconds
-   */
-  function applyMove(dt) {
-    if (!locomotion || dt <= 0) return;
-    moveCarryX += locomotion.vx * dt;
-    moveCarryY += locomotion.vy * dt;
-
-    const dx = moveCarryX >= 0 ? Math.floor(moveCarryX) : Math.ceil(moveCarryX);
-    const dy = moveCarryY >= 0 ? Math.floor(moveCarryY) : Math.ceil(moveCarryY);
-    if (dx === 0 && dy === 0) return;
-
-    moveCarryX -= dx;
-    moveCarryY -= dy;
-    moveBy({ dx, dy });
   }
 
   /**
@@ -171,94 +142,56 @@ export function createWanderController(deps) {
   }
 
   /**
-   * Drive window position while a locomotion clip is active.
-   * @param {number} now
-   */
-  function tick(now) {
-    rafId = null;
-    if (!locomotion) return;
-
-    // Only hard-block stops an in-progress walk (not "auto wander off").
-    if (isHardBlocked() || Date.now() >= locomotion.until) {
-      stopLocomotion();
-      return;
-    }
-
-    // If motion left walk (user interaction / scene), stop moving.
-    // hop / bounce are in-place clips — they must not drive window translation.
-    const act = motion.getAction?.();
-    if (act !== "walk") {
-      stopLocomotion();
-      return;
-    }
-
-    if (!lastTick) lastTick = now;
-    const dt = Math.min(0.05, Math.max(0, (now - lastTick) / 1000));
-    lastTick = now;
-
-    applyMove(dt);
-
-    rafId = requestAnimationFrame(tick);
-  }
-
-  function startRaf() {
-    if (rafId != null) return;
-    lastTick = 0;
-    rafId = requestAnimationFrame(tick);
-  }
-
-  /**
-   * Called from motion actionChange when walk starts.
-   * Drives locomotion for walk only; hop/bounce stay in place.
+   * Called from motion actionChange.
+   * - walk 启动：标记行走中（位移由主进程驱动，这里不再自建 rAF）
+   * - 其他动作：如果正在走，让主进程停下（用户点击/菜单切走了动作）
    * @param {string} actionId
    * @param {{ holdMs?: number|null }} [meta]
    */
-  function onAction(actionId, meta = {}) {
+  function onAction(actionId) {
     if (actionId === "walk") {
-      // Re-use existing velocity if planner already set it; else invent a path.
-      if (!locomotion || locomotion.kind !== "walk") {
-        const facing = motion.getFacing?.();
-        const dir = facing === "left" ? -1 : 1;
-        motion.setFacing(dir);
-        const hold = Number(meta.holdMs) > 0 ? Number(meta.holdMs) : 3200;
-        locomotion = {
-          kind: "walk",
-          vx: dir * WALK_SPEED,
-          vy: 0,
-          until: Date.now() + hold + 80,
-        };
-      } else {
-        // Planner set velocity; refresh deadline from hold.
-        const hold = Number(meta.holdMs) > 0 ? Number(meta.holdMs) : 3200;
-        locomotion.until = Date.now() + hold + 80;
-      }
-      startRaf();
+      walking = true;
       return;
     }
-
-    // hop / bounce: happy in-place jump — keep horizontal window position fixed.
-    if (actionId === "bounce" || actionId === "hop") {
-      stopLocomotion();
-      return;
+    if (walking) {
+      walking = false;
+      requestWalkStop();
     }
-
-    // Any other action ends locomotion (sit, talk, idle, …).
-    stopLocomotion();
   }
 
   /**
-   * Pick walk direction / duration from desktop free space.
-   * A walk is strictly **horizontal** (level, facing flips with direction) or
-   * strictly **vertical** (straight climb up / descend down, facing unchanged) —
-   * never diagonal. Pinned to the ground edge → climb; pinned to the top edge →
-   * descend; open space → mostly level, occasionally vertical.
+   * 主进程发来 walk-end（到边 / 走完 / 被停）时调用：把动作收回来。
+   * @param {"time"|"edge"|"stopped"|"drag"} [reason]
+   */
+  function noteWalkEnd(reason) {
+    if (motion.getAction?.() !== "walk") return;
+    walking = false;
+    if (reason === "stopped" || reason === "drag") return;
+    motion.setContext?.("");
+    if (reason === "edge") {
+      if (typeof motion.playBehavior === "function") {
+        motion.playBehavior("settleEdge", { force: true });
+      } else {
+        motion.play("idle", { force: true, fromIdle: true });
+      }
+      return;
+    }
+    if (typeof motion.playBehavior === "function") {
+      motion.playBehavior("settle", { force: true });
+    } else {
+      motion.play("idle", { force: true, fromIdle: true });
+    }
+  }
+
+  /**
+   * 选方向与时长：只做水平行走。靠边时朝屏幕里有空间的一侧走；
+   * 时长按可用空间封顶，避免走到屏幕边缘被硬挡住。
    * @param {number} preferredDir
+   * @param {number} speed
    * @param {number} duration
    */
-  async function resolveWalkPlan(preferredDir, duration) {
-    let dir = preferredDir;
-    /** vertical leg: -1 climb up, 0 level, +1 descend down */
-    let vdir = 0;
+  async function resolveWalkPlan(preferredDir, speed, duration) {
+    let dir = preferredDir === -1 ? -1 : 1;
     let ms = duration;
 
     try {
@@ -270,78 +203,30 @@ export function createWanderController(deps) {
             0,
             area.x + area.width - (bounds.x + bounds.width) - EDGE_MARGIN_PX,
           );
-          const aboveRoom = Math.max(0, bounds.y - area.y - EDGE_MARGIN_PX);
-          const belowRoom = Math.max(
-            0,
-            area.y + area.height - (bounds.y + bounds.height) - EDGE_MARGIN_PX,
-          );
 
-          // Pick the movement mode: vertical climb/descend or level walk.
-          if (belowRoom < 40 && aboveRoom > belowRoom) {
-            // Pinned to the ground edge → climb straight up (mostly).
-            vdir = Math.random() < 0.6 ? -1 : 0;
-          } else if (aboveRoom < 40 && belowRoom > aboveRoom) {
-            // Pinned to the top edge → come straight down (mostly).
-            vdir = Math.random() < 0.6 ? 1 : 0;
-          } else if (Math.random() < VERT_WALK_CHANCE) {
-            // Open space: occasional straight vertical walk.
-            vdir = Math.random() < 0.5 ? -1 : 1;
+          // 靠边就朝里走
+          if (leftRoom < MIN_ROOM_PX && rightRoom >= MIN_ROOM_PX) dir = 1;
+          else if (rightRoom < MIN_ROOM_PX && leftRoom >= MIN_ROOM_PX) dir = -1;
+
+          const room = dir < 0 ? leftRoom : rightRoom;
+          if (room < MIN_ROOM_PX) {
+            // 两边都挤：放弃这次行走（宁可原地小跳，也不贴着屏幕边“原地踏步”）
+            return { dir, duration: 0, room: 0 };
           }
-
-          if (vdir !== 0) {
-            const vRoom = vdir < 0 ? aboveRoom : belowRoom;
-            if (vRoom > 8) {
-              // Cap duration by vertical room so she stops before the work-area
-              // top/bottom edge clamps her in place.
-              const maxMs = Math.max(
-                900,
-                Math.min(WALK_MS_MAX, (vRoom / WALK_VERT_SPEED) * 1000),
-              );
-              ms = Math.min(ms, maxMs);
-            } else {
-              // No vertical room that way — fall back to a level walk.
-              vdir = 0;
-            }
-          }
-
-          if (vdir === 0) {
-            // Level walk: decide from the window edges, not center, so she turns
-            // before the desktop clamp makes her jitter in place.
-            if (leftRoom < 40 && rightRoom > leftRoom) dir = 1;
-            else if (rightRoom < 40 && leftRoom > rightRoom) dir = -1;
-            else if (leftRoom < 8 && rightRoom < 8) {
-              // Fully pinched — still walk in place briefly so the clip is visible.
-              dir = preferredDir || 1;
-            }
-
-            const room = dir < 0 ? leftRoom : rightRoom;
-            if (room > 8) {
-              const maxMs = Math.max(900, Math.min(WALK_MS_MAX, (room / WALK_SPEED) * 1000));
-              ms = Math.min(ms, maxMs);
-            } else {
-              // Almost no room that way: flip and use the other side if possible.
-              const altDir = -dir;
-              const altRoom = altDir < 0 ? leftRoom : rightRoom;
-              if (altRoom > room) {
-                dir = altDir;
-                const maxMs = Math.max(900, Math.min(WALK_MS_MAX, (altRoom / WALK_SPEED) * 1000));
-                ms = Math.min(ms, maxMs);
-              } else {
-                ms = Math.min(ms, 1200);
-              }
-            }
-          }
+          // 缓动会损失约 18% 的距离，按 room 反推最长时长
+          const maxMs = Math.max(700, (room / (speed * 0.82)) * 1000);
+          ms = Math.min(ms, maxMs);
         }
       }
     } catch {
       // offline / no petApi — keep random dir
     }
 
-    return { dir, vdir, duration: ms };
+    return { dir, duration: ms, room: 999 };
   }
 
   /**
-   * Plan a destination-ish walk toward a random point in the work area.
+   * Plan a walk along the ground (horizontal only).
    * @param {{ force?: boolean, preferDir?: number|null, zoneId?: string|null }} [opts]
    *   force=true: user menu — ignore auto-roam/sleep gates
    */
@@ -354,13 +239,14 @@ export function createWanderController(deps) {
     }
 
     const facing = motion.getFacing?.();
-    let preferredDir =
+    const preferredDir =
       opts.preferDir === 1 || opts.preferDir === -1
         ? opts.preferDir
         : facing === "left"
           ? -1
           : 1;
     let duration = WALK_MS_MIN + Math.random() * (WALK_MS_MAX - WALK_MS_MIN);
+    const speed = WALK_SPEED_MIN + Math.random() * (WALK_SPEED_MAX - WALK_SPEED_MIN);
 
     // Corner walks are slightly shorter (before room clamp).
     const zoneId = opts.zoneId || null;
@@ -368,35 +254,36 @@ export function createWanderController(deps) {
       duration *= 0.8;
     }
 
-    const plan = await resolveWalkPlan(preferredDir, duration);
+    const plan = await resolveWalkPlan(preferredDir, speed, duration);
     // Re-check after await: user may have started a drag.
     if (force ? isHardBlocked() : !canAutoRoam()) return false;
+    if (!plan.room) return false;
 
     const dir = plan.dir;
-    const vdir = plan.vdir || 0;
-    const vertical = vdir !== 0;
     duration = plan.duration;
+    const holdMs = Math.max(700, Math.round(duration));
 
-    // Level walks face the travel direction; vertical climbs keep current facing.
-    if (!vertical) motion.setFacing(dir);
+    // 先让主进程开始位移；被拒绝（不在底面 / 拖拽中 / 贴边）就不播走路动画
+    let res = null;
+    try {
+      res = await Promise.resolve(
+        walk?.({ dir, speed, duration: holdMs }) ?? null,
+      );
+    } catch {
+      res = null;
+    }
+    if (res && res.ok === false) return false;
+    if (force ? isHardBlocked() : !canAutoRoam()) {
+      requestWalkStop();
+      return false;
+    }
+
+    motion.setFacing(dir);
     // Clear sleep / sit context so fallback after walk is idle, not sleep.
     motion.setContext?.("");
-    const walkVx = vertical ? 0 : dir * WALK_SPEED * (0.85 + Math.random() * 0.3);
-    const walkVy = vertical ? vdir * WALK_VERT_SPEED * (0.5 + Math.random() * 0.5) : 0;
-    const holdMs = Math.max(900, Math.round(duration));
-
-    locomotion = {
-      kind: "walk",
-      vx: walkVx,
-      vy: walkVy,
-      until: Date.now() + holdMs + 80,
-    };
-    moveCarryX = 0;
-    moveCarryY = 0;
-
-    motion.lockFor?.(holdMs);
+    motion.lockFor?.(holdMs + 200);
     motion.play("walk", { force: true, holdMs });
-    startRaf();
+    walking = true;
     try {
       onRoamStart?.("walk");
     } catch {
@@ -417,7 +304,6 @@ export function createWanderController(deps) {
       return false;
     }
 
-    stopLocomotion();
     motion.setContext?.("");
     motion.lockFor?.(1200);
     motion.play("hop", { force: true, holdMs: 1400 });
@@ -484,11 +370,15 @@ export function createWanderController(deps) {
       // Don't interrupt talk / celebrate / sit mid-clip — only roam from calm states.
       if (isCalmAction(act)) {
         if (Math.random() < bias.walkVsHop) {
-          await planWalk({
+          const ok = await planWalk({
             force: false,
             preferDir: bias.preferDir,
             zoneId: bias.zoneId,
           });
+          // 贴边没地方走：改成原地小跳（总比什么都不做好）
+          if (!ok && canAutoRoam() && isCalmAction(motion.getAction?.())) {
+            planHop({ force: false });
+          }
         } else {
           planHop({ force: false });
         }
@@ -506,13 +396,19 @@ export function createWanderController(deps) {
   function stop() {
     enabled = false;
     clearRoamTimer();
-    stopLocomotion();
+    if (walking) {
+      walking = false;
+      requestWalkStop();
+    }
   }
 
   /** Pause planner + locomotion (user dragging). */
   function pause() {
-    stopLocomotion();
     clearRoamTimer();
+    if (walking) {
+      walking = false;
+      requestWalkStop();
+    }
   }
 
   /** Resume after drag / interaction. */
@@ -527,6 +423,7 @@ export function createWanderController(deps) {
     pause,
     resume,
     onAction,
+    noteWalkEnd,
     planWalk,
     planHop,
   };
