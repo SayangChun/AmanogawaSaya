@@ -100,6 +100,35 @@ let pointerArmed = false;
 let suppressClickUntil = 0;
 /** @type {null | (() => void)} */
 let pendingAfterDrag = null;
+/** 松手后到落地之间：窗口正在物理下落 / 滑行 */
+let airborne = false;
+/** 落地事件兜底定时器（主进程异常时也能恢复） */
+let landingFallbackTimer = null;
+/** 光标追踪：下一次允许自动转向的时间 */
+let nextFacingAt = 0;
+/** 光标追踪轮询 */
+let cursorPollTimer = null;
+
+/** —— 背身状态（伪 3D 转身：看天 / 闹别扭 / 等你回来）—— */
+/** 转过去 / 转回来各自耗时（rotateY 扫过侧棱） */
+const BACK_TURN_MS = 520;
+const BACK_FRONT_MS = 440;
+/** 背身时允许的平静动作（只有这些动作下才会自己背过身去） */
+const BACK_CALM_ACTIONS = new Set(["idle", "breathe", "calm", "soft", "look", "sway", "think"]);
+/** 光标多久没动 → 当她以为你离开了电脑 */
+const AWAY_CURSOR_IDLE_MS = 3 * 60_000;
+/** @type {null | { reason: "gaze"|"shy"|"away", until: number, timer: any, awayCursor: {x:number,y:number}|null }} */
+let backState = null;
+/** 转回正面后恢复漫游的定时器 */
+let backResumeTimer = null;
+/** 下一次考虑「背过身看天」的时刻 */
+let nextGazeAt = 0;
+/** 光标活动追踪（判断人是否离开） */
+let lastCursorMoveAt = 0;
+let cursorTrack = { x: null, y: null };
+/** 连续摸头 / 挠痒计数（短时间多次 → 害羞背过身） */
+let touchStreak = { times: [] };
+let nextShyAwayAt = 0;
 
 /** —— 直播感：指针在她身上的状态（hover / 注视） —— */
 /** 指针当前是否位于 pet 身体矩形内 */
@@ -224,11 +253,13 @@ const motion = createMotionController({
 
 const wander = createWanderController({
   motion,
-  moveBy: (delta) => window.petApi?.moveBy?.(delta),
+  // 地面水平行走由主进程物理层驱动（带起停缓动 / 到边停止）
+  walk: (opts) => window.petApi?.walk?.(opts) ?? Promise.resolve({ ok: false }),
+  walkStop: () => window.petApi?.walkStop?.(),
   getBounds: () => window.petApi?.bounds?.() ?? Promise.resolve(null),
   getWorkArea: () => window.petApi?.workArea?.() ?? Promise.resolve(null),
   getRoamBias: (opts) => zoneTracker.getRoamBias(opts),
-  isBlocked: () => isDragging || pointerArmed,
+  isBlocked: () => isDragging || pointerArmed || airborne || isBackFacing(),
   onRoamStart: (_kind) => {
     if (Math.random() < 0.15 && !bubbleOpen) {
       const line = speakState(timeBucket());
@@ -244,6 +275,7 @@ const wander = createWanderController({
  */
 function showStreamLine(text, opts = {}) {
   if (!text) return;
+  if (isBackFacing()) return;
   if (chatOpen || dockOpen || isDragging || pointerArmed) return;
   currentScene = opts.scene || "chatter";
   currentLine = text;
@@ -274,6 +306,7 @@ streamPresence = createStreamPresence({
     Boolean(
       isDragging ||
         pointerArmed ||
+        isBackFacing() ||
         dockOpen ||
         chatOpen ||
         bubbleOpen ||
@@ -349,6 +382,241 @@ async function finishDragWithZone(opts = {}) {
   } else {
     motion.play("idle", { force: true, fromIdle: true });
   }
+}
+
+/**
+ * 拖拽末速度（px/s）：取最近 140ms 的位移。
+ * 停住一会儿再松手 → 速度为 0（只自由落体，不会被“甩”出去）。
+ * @param {null | { samples?: Array<{ t:number, x:number, y:number }> }} session
+ * @returns {{ vx: number, vy: number }}
+ */
+function dragVelocityOf(session) {
+  const samples = session?.samples;
+  if (!Array.isArray(samples) || samples.length < 2) return { vx: 0, vy: 0 };
+  const now = performance.now();
+  const recent = samples.filter((s) => now - s.t <= 140);
+  if (recent.length < 2) return { vx: 0, vy: 0 };
+  const a = recent[0];
+  const b = recent[recent.length - 1];
+  const dt = (b.t - a.t) / 1000;
+  if (dt <= 0.005) return { vx: 0, vy: 0 };
+  return { vx: (b.x - a.x) / dt, vy: (b.y - a.y) / dt };
+}
+
+function clearLandingFallback() {
+  if (landingFallbackTimer) {
+    clearTimeout(landingFallbackTimer);
+    landingFallbackTimer = null;
+  }
+}
+
+function armLandingFallback() {
+  clearLandingFallback();
+  landingFallbackTimer = setTimeout(() => {
+    landingFallbackTimer = null;
+    if (!airborne) return;
+    onLanded({ impact: 0, vx: 0 });
+  }, 1800);
+}
+
+/**
+ * 松手：把速度交给主进程物理层（抛掷 / 重力下落 / 落地反弹）。
+ * 空中保持被拎起姿态，落地后由 onLanded 接管。
+ * @param {{ vx: number, vy: number }} velocity
+ */
+function finishDragRelease(velocity) {
+  motion.setPaused?.(false, { skipResume: true });
+  wander.resume();
+  airborne = true;
+  dom.petActor?.classList.add("is-airborne");
+  motion.play("drag", { force: true, endless: true });
+  if (typeof window.petApi?.releaseDrag === "function") {
+    window.petApi.releaseDrag(velocity);
+    armLandingFallback();
+    return;
+  }
+  // 降级（无主进程物理）：回到旧的分区 settle
+  airborne = false;
+  dom.petActor?.classList.remove("is-airborne");
+  void finishDragWithZone({ deferUi: false });
+}
+
+/**
+ * 落地（主进程 pet:motion 的 land 事件）：
+ * 轻放 → 软软站定；摔重了 → 惊一下/蹲一下缓过来，偶尔嘀咕一句。
+ * @param {{ impact?: number, vx?: number }} [ev]
+ */
+function onLanded(ev) {
+  clearLandingFallback();
+  const wasAirborne = airborne;
+  airborne = false;
+  dom.petActor?.classList.remove("is-airborne");
+  if (isDragging || pointerArmed) return;
+
+  const impact = Math.max(0, Number(ev?.impact) || 0);
+  const hard = impact > 620;
+  motion.playBehavior(hard ? "landHard" : "landSoft", { force: true });
+
+  if (hard && !bubbleOpen && !dockOpen && !chatOpen && Math.random() < 0.6) {
+    const line = speakState("landHard");
+    currentScene = "landHard";
+    currentLine = line.text;
+    pulseMood("landHard");
+    openBubble(5200);
+    updateBubbleDom({ typing: true });
+    typewriter?.start(currentLine);
+  }
+
+  if (wasAirborne) {
+    syncWindowChrome();
+    armStickyHit();
+    refreshMouseIgnore(lastPointerClientX, lastPointerClientY);
+    wander.resume();
+  }
+}
+
+/** 是否处于背身状态（背过身待机，或正在转过去 / 转回来） */
+function isBackFacing() {
+  return Boolean(backState) || motion.getAction?.() === "back";
+}
+
+function clearBackTimer() {
+  if (backState?.timer) {
+    clearTimeout(backState.timer);
+    backState.timer = null;
+  }
+}
+
+function clearBackResume() {
+  if (backResumeTimer) {
+    clearTimeout(backResumeTimer);
+    backResumeTimer = null;
+  }
+}
+
+/**
+ * 背身相关台词：气泡逐字 + 情绪脉冲（动作由转身接管，不走场景合成）。
+ * @param {string} scene
+ * @param {number} [bubbleMs]
+ */
+function backLine(scene, bubbleMs = 6500) {
+  const line = speakState(scene);
+  currentScene = scene;
+  currentLine = line.text;
+  pulseMood(scene);
+  openBubble(bubbleMs);
+  updateBubbleDom({ typing: true });
+  typewriter?.start(currentLine);
+  persist();
+}
+
+/**
+ * 背过身去：伪 3D 转身 → 背面待机。
+ * reason: gaze = 看天/发呆（自己转回来）；shy = 被连摸连挠后闹别扭；away = 等不到人。
+ * @param {"gaze"|"shy"|"away"} reason
+ * @param {{ ms?: number, line?: boolean, dir?: 1|-1, scene?: string, awayCursor?: {x:number,y:number}|null }} [opts]
+ * @returns {boolean}
+ */
+function turnAway(reason, opts = {}) {
+  if (isDragging || pointerArmed || airborne || dockOpen || chatOpen) return false;
+  if (motion.isPaused?.()) return false;
+  const stayByReason = {
+    gaze: 13_000 + Math.random() * 13_000,
+    shy: 8_500 + Math.random() * 6_500,
+    away: 10 * 60_000,
+  };
+  const stay = Math.max(2500, Number(opts.ms) || stayByReason[reason] || 13_000);
+
+  clearBackTimer();
+  clearBackResume();
+  backState = {
+    reason,
+    until: Date.now() + stay,
+    timer: null,
+    awayCursor: opts.awayCursor || null,
+  };
+  backState.timer = setTimeout(() => {
+    if (!backState || backState.reason !== reason) return;
+    turnFront("timeout");
+  }, stay);
+
+  wander.pause();
+  if (typeof motion.turnTo === "function") {
+    motion.turnTo("back", { dur: BACK_TURN_MS, dir: opts.dir === -1 ? -1 : 1 });
+  } else {
+    motion.play("back", { force: true, endless: true });
+  }
+
+  const scene =
+    opts.scene || (reason === "shy" ? "turnAway" : reason === "gaze" ? "gazeAway" : "");
+  if (scene && opts.line !== false) backLine(scene);
+  return true;
+}
+
+/**
+ * 转回正面。
+ * @param {"timeout"|"called"|"interrupted"} [reason]
+ * @param {{ line?: boolean, dir?: 1|-1, scene?: string }} [opts]
+ * @returns {boolean}
+ */
+function turnFront(reason = "timeout", opts = {}) {
+  if (!isBackFacing()) return false;
+  const prevReason = backState?.reason || null;
+  clearBackTimer();
+  backState = null;
+  wander.pause();
+  // 看天结束之后：隔久一点再考虑下一次（别让她老背对着你）
+  if (prevReason === "gaze") {
+    nextGazeAt = Math.max(nextGazeAt, Date.now() + 55_000 + Math.random() * 45_000);
+  }
+
+  const dur = BACK_FRONT_MS;
+  if (typeof motion.turnTo === "function") {
+    motion.turnTo("idle", { dur, dir: opts.dir === -1 ? -1 : 1 });
+  } else {
+    motion.play("idle", { force: true, fromIdle: true });
+  }
+
+  // 转完再放开漫游（期间 isBackFacing 仍挡住行走）
+  clearBackResume();
+  backResumeTimer = setTimeout(() => {
+    backResumeTimer = null;
+    if (isDragging || pointerArmed || airborne || dockOpen || chatOpen) return;
+    if (isBackFacing()) return;
+    wander.resume();
+  }, dur + 60);
+
+  if (reason === "called" || opts.scene) {
+    if (opts.line !== false) backLine(opts.scene || "turnBack", 6000);
+  }
+  return true;
+}
+
+/** 此刻是否适合自己背过身去（不忙、不被打扰、站在平静动作里；夜里睡着了就不折腾） */
+function canTurnAwayQuietly() {
+  if (dockOpen || chatOpen || bubbleOpen || hoverOnPet) return false;
+  if (motion.isPaused?.()) return false;
+  if (motion.isEnabled && !motion.isEnabled()) return false;
+  const actor = dom.petActor || document.querySelector("#pet-actor");
+  if (actor?.dataset?.context === "sleep") return false;
+  return BACK_CALM_ACTIONS.has(motion.getAction?.());
+}
+
+/**
+ * 记录一次摸头 / 挠痒：同一种 9 秒内累计 3 次（或任意触摸 4 次）→ true。
+ * @param {"pat"|"tickle"} kind
+ * @returns {boolean}
+ */
+function noteTouchStreak(kind) {
+  const now = Date.now();
+  touchStreak.times = touchStreak.times.filter((item) => now - item.t < 9000);
+  touchStreak.times.push({ t: now, kind });
+  const sameKind = touchStreak.times.filter((item) => item.kind === kind).length;
+  if (sameKind >= 3 || touchStreak.times.length >= 4) {
+    touchStreak.times = [];
+    return true;
+  }
+  return false;
 }
 
 function setDraggingLock(on) {
@@ -742,6 +1010,8 @@ function maybeAppendAffinityMilestone(before, gained) {
 }
 
 function say(scene, { affinityGain = 0 } = {}) {
+  // 背过身时被叫到：先转回来（正常路径在点击/菜单入口已拦截）
+  if (isBackFacing()) turnFront("interrupted", { line: false });
   const line = speakState(scene);
   currentScene = scene;
   currentLine = line.text;
@@ -877,6 +1147,7 @@ async function toggleChat(show) {
   if (willOpen) {
     // dock 与 chat 不并存：先收起 dock（其内部会measure/correct）
     if (dockOpen) await toggleDock(false);
+    if (isBackFacing()) turnFront("interrupted", { line: false });
     const feetY = await measurePetFeetScreenY();
     const bodyX = await measurePetBodyScreenCenterX();
     const prevFeet = measureFeetFromBottomClient();
@@ -1013,13 +1284,15 @@ function canProactiveSpeak() {
   return (
     Date.now() - lastProactiveAt >= PROACTIVE_COOLDOWN_MS &&
     !isDragging &&
-    !pointerArmed
+    !pointerArmed &&
+    !isBackFacing()
   );
 }
 
 /** 她主动开口：聊天开着就直接接话，平时用气泡逐字说 */
 function proactiveSay(text, { scene = "chatTalk", bubbleMs = 9000 } = {}) {
   if (!text) return;
+  if (isBackFacing()) return;
   lastProactiveAt = Date.now();
   currentScene = scene;
   currentLine = text;
@@ -1105,7 +1378,7 @@ function maybeNightOwl() {
   } catch {
     return; // localStorage 不可用就放弃（避免每晚轰炸）
   }
-  if (bubbleOpen || chatOpen || dockOpen) return;
+  if (bubbleOpen || chatOpen || dockOpen || isBackFacing()) return;
   proactiveSay(speakState("nightOwl").text, { scene: "nightOwl" });
 }
 
@@ -1138,6 +1411,7 @@ async function toggleDock(show, pointer = {}) {
 
   // chat 与 dock 不并存：开 dock 前先收起 chat
   if (willOpen && chatOpen) await toggleChat(false);
+  if (willOpen && isBackFacing()) turnFront("interrupted", { line: false });
 
   if (!willOpen) {
     const feetY = await measurePetFeetScreenY();
@@ -1703,26 +1977,20 @@ function bind() {
         if (session && Number(session.pathLen) > 0) {
           streamPresence?.noteDragEnd(Number(session.pathLen));
         }
-        const deferred = pendingAfterDrag;
         pendingAfterDrag = null;
-        if (deferred) {
-          void finishDragWithZone({ deferUi: true }).then(() => {
-            requestAnimationFrame(() => {
-              if (!isDragging && !pointerArmed) {
-                deferred();
-                syncWindowChrome();
-                armStickyHit();
-                refreshMouseIgnore(lastPointerClientX, lastPointerClientY);
-              }
-            });
-          });
-        } else {
-          void finishDragWithZone({ deferUi: false }).then(() => {
-            syncWindowChrome();
-            armStickyHit();
-            refreshMouseIgnore(lastPointerClientX, lastPointerClientY);
-          });
+        // 松手速度 → 主进程物理：抛掷 / 自由落体 / 落地
+        if (typeof window.petApi?.releaseDrag === "function") {
+          finishDragRelease(dragVelocityOf(session));
+          armStickyHit();
+          refreshMouseIgnore(pointer.clientX, pointer.clientY);
+          return true;
         }
+        // 降级（无主进程物理）：旧的 settle 收尾
+        void finishDragWithZone({ deferUi: false }).then(() => {
+          syncWindowChrome();
+          armStickyHit();
+          refreshMouseIgnore(lastPointerClientX, lastPointerClientY);
+        });
         return true;
       }
 
@@ -1753,6 +2021,8 @@ function bind() {
         startY: event.screenY,
         moved: false,
         pathLen: 0,
+        // 速度采样（用于松手抛掷）
+        samples: [],
       };
       try {
         pet.setPointerCapture(event.pointerId);
@@ -1777,6 +2047,12 @@ function bind() {
         isDragging = true;
         pet.classList.add("is-dragging");
         pendingAfterDrag = null;
+        // 被拎起来：背身状态就此结束（setPaused 会把她快速转回正面）
+        if (isBackFacing()) {
+          clearBackTimer();
+          clearBackResume();
+          backState = null;
+        }
         setDraggingLock(true);
         motion.setPaused?.(true);
         wander.pause();
@@ -1790,6 +2066,11 @@ function bind() {
       if (dx === 0 && dy === 0) return;
 
       drag.pathLen = (drag.pathLen || 0) + Math.abs(dx) + Math.abs(dy);
+      // 速度采样：松手时取最近 140ms 的位移算抛掷速度
+      if (Array.isArray(drag.samples)) {
+        drag.samples.push({ t: performance.now(), x: event.screenX, y: event.screenY });
+        if (drag.samples.length > 16) drag.samples.shift();
+      }
       // 拖拽惯性：瞬时速度 → 身体倾斜（Flow 层平滑趋近，松手回正）
       motion.setDragLean(Math.max(-1, Math.min(1, dx * 0.35)));
       window.petApi?.moveBy?.({ dx, dy });
@@ -1806,19 +2087,47 @@ function bind() {
       if (dragged) return;
       if (Date.now() < suppressClickUntil) return;
 
+      // 背过身时被戳 / 被摸：转回来（不再按正面分区反应）
+      if (isBackFacing()) {
+        const rect0 = pet.getBoundingClientRect();
+        spawnParticles(event.clientX - rect0.left, event.clientY - rect0.top, "✨");
+        turnFront("called");
+        return;
+      }
+
       // 直播感：短窗口内被连戳 ≥3 次 → 她有意见了
       const pokedAt = Date.now();
       pokeTimes = pokeTimes.filter((t) => pokedAt - t < 2500);
       pokeTimes.push(pokedAt);
+
+      const rect = pet.getBoundingClientRect();
+      // 触摸分区（VPet 式）：摸头 / 戳身体 / 挠腿脚，各有不同反应
+      const relY = (event.clientY - rect.top) / Math.max(1, rect.height);
+      let touchScene = Math.random() < 0.55 ? timeBucket() : "tap";
+      if (relY < 0.36) touchScene = "pat";
+      else if (relY > 0.82) touchScene = "tickle";
+
+      // 短时间连摸头 / 连挠：她害羞了，背过身去缓一缓（优先于连戳反应）
+      if (
+        (touchScene === "pat" || touchScene === "tickle") &&
+        !airborne &&
+        Date.now() >= nextShyAwayAt &&
+        noteTouchStreak(touchScene)
+      ) {
+        pokeTimes = [];
+        nextShyAwayAt = Date.now() + 40_000;
+        spawnParticles(event.clientX - rect.left, event.clientY - rect.top, "✨");
+        turnAway("shy", { line: true });
+        return;
+      }
+
       if (pokeTimes.length >= 3) {
         const count = pokeTimes.length;
         pokeTimes = [];
         streamPresence?.notePokeRapid(count);
       }
 
-      const scene = Math.random() < 0.55 ? timeBucket() : "tap";
-      say(scene, { affinityGain: 1 });
-      const rect = pet.getBoundingClientRect();
+      say(touchScene, { affinityGain: 1 });
       spawnParticles(event.clientX - rect.left, event.clientY - rect.top, "✨");
     });
 
@@ -1844,6 +2153,12 @@ function bind() {
       event.preventDefault();
       event.stopPropagation();
       if (isDragging || Date.now() < suppressClickUntil) return;
+      if (isBackFacing()) {
+        const rect = pet.getBoundingClientRect();
+        spawnParticles(event.clientX - rect.left, event.clientY - rect.top, "💖");
+        turnFront("called");
+        return;
+      }
       if (dockOpen) toggleDock(false, { clientX: event.clientX, clientY: event.clientY });
       const scene = Math.random() < 0.5 ? "affinityUp" : "praise";
       say(scene, { affinityGain: 2 });
@@ -1869,14 +2184,16 @@ function bind() {
 document.addEventListener(
   "pointermove",
   (e) => {
+    // 窗口内任何指针移动都算「人在」——重置离开计时
+    lastCursorMoveAt = Date.now();
     if (isDragging || pointerArmed) {
       notePointerClient(e.clientX, e.clientY);
       // 视线跟随：她在窗口内始终微微朝光标方向偏移（拖拽倾斜由 pet 局部分支管）
-      motion.setFlowPointer(pointerFlowNorm(e.clientX));
+      motion.setFlowPointer(pointerFlowNorm(e.clientX), pointerFlowNormY(e.clientY));
       return;
     }
     trackHover(e.clientX, e.clientY);
-    motion.setFlowPointer(pointerFlowNorm(e.clientX));
+    motion.setFlowPointer(pointerFlowNorm(e.clientX), pointerFlowNormY(e.clientY));
     scheduleRefreshMouseIgnore(e.clientX, e.clientY);
   },
   { passive: true, capture: true },
@@ -1895,6 +2212,21 @@ function pointerFlowNorm(x) {
   const span = Math.max(60, r.width * 0.75);
   const nx = (x - cx) / span;
   return Number.isFinite(nx) ? Math.max(-1, Math.min(1, nx)) : null;
+}
+
+/**
+ * 垂直方向的归一化（-1 上 .. 1 下），供 Flow 层 3D 俯仰。
+ * @param {number} y
+ * @returns {number | null}
+ */
+function pointerFlowNormY(y) {
+  const pet = dom.petHit || document.querySelector("#pet-hit");
+  if (!pet || typeof y !== "number") return null;
+  const r = pet.getBoundingClientRect();
+  const cy = r.top + r.height * 0.42;
+  const span = Math.max(60, r.height * 0.7);
+  const ny = (y - cy) / span;
+  return Number.isFinite(ny) ? Math.max(-1, Math.min(1, ny)) : null;
 }
 
 /**
@@ -1927,6 +2259,119 @@ function trackHover(x, y) {
       hoverLastX = x;
       hoverLastY = y;
     }
+  }
+}
+
+/** 光标追踪轮询间隔：足够让视线跟手，又不至于频繁 IPC */
+const CURSOR_POLL_MS = 160;
+/** 这些动作下允许她自然转向光标所在的一侧（走路/坐躺/互动中不翻） */
+const FACING_FOLLOW_ACTIONS = new Set([
+  "idle",
+  "breathe",
+  "sway",
+  "look",
+  "calm",
+  "soft",
+  "smile",
+  "nod",
+  "think",
+  "peek",
+  "alert",
+  "yawn",
+]);
+
+/**
+ * 全局光标追踪：光标在窗口外时，让她的视线（Flow 偏移）与朝向跟随鼠标；
+ * 同时承担背身状态的调度：安静时偶尔背过身看天、人走了背过身去等、人回来就转身。
+ */
+async function pollCursor() {
+  if (!window.petApi?.cursor || !window.petApi?.bounds) return;
+  if (isDragging || pointerArmed || airborne || dockOpen || chatOpen) return;
+  if (document.hidden) return;
+  try {
+    const [cur, bounds] = await Promise.all([
+      window.petApi.cursor(),
+      window.petApi.bounds(),
+    ]);
+    if (!cur || !bounds) return;
+    const now = Date.now();
+
+    // 光标活动追踪：多久没动 → 她以为你离开了电脑
+    if (
+      cursorTrack.x == null ||
+      Math.hypot(cur.x - cursorTrack.x, cur.y - cursorTrack.y) > 3
+    ) {
+      cursorTrack.x = cur.x;
+      cursorTrack.y = cur.y;
+      lastCursorMoveAt = now;
+    }
+
+    // —— 背身中：只有「你回来了」能让她提前转回正面（其余交互走点击 / 拖拽路径）——
+    if (backState) {
+      if (backState.reason === "away") {
+        const a = backState.awayCursor;
+        if (!a || Math.hypot(cur.x - a.x, cur.y - a.y) > 70) {
+          turnFront("called", { scene: "userBack" });
+        }
+      }
+      return;
+    }
+    if (isBackFacing()) return;
+
+    // —— 偶尔背过身看天 / 发呆：安静独处时才会发生 ——
+    if (now >= nextGazeAt) {
+      nextGazeAt = now + 40_000 + Math.random() * 40_000;
+      if (canTurnAwayQuietly()) {
+        let chance = 0.34;
+        try {
+          const m = moodEngine.snapshot();
+          if (m && m.calm >= 62) chance += 0.2;
+          if (m && m.missing >= 58) chance += 0.15;
+        } catch {
+          /* 情绪缺席按基础概率 */
+        }
+        if (Math.random() < chance) {
+          turnAway("gaze", { line: Math.random() < 0.5 });
+          return;
+        }
+      }
+    }
+
+    // —— 人离开很久（系统空闲或光标长时间不动）：背过身去等 ——
+    const away =
+      streamPresence?.isUserAway?.() || now - lastCursorMoveAt > AWAY_CURSOR_IDLE_MS;
+    if (away && canTurnAwayQuietly()) {
+      turnAway("away", { line: false, awayCursor: { x: cur.x, y: cur.y } });
+      return;
+    }
+
+    const pet = dom.petHit || document.querySelector("#pet-hit");
+    if (!pet) return;
+    const r = pet.getBoundingClientRect();
+    const cx = bounds.x + (r.left + r.right) / 2;
+    const cy = bounds.y + (r.top + r.bottom) / 2;
+    const dx = cur.x - cx;
+    const dy = cur.y - cy;
+    const inside =
+      cur.x >= bounds.x &&
+      cur.x <= bounds.x + bounds.width &&
+      cur.y >= bounds.y &&
+      cur.y <= bounds.y + bounds.height;
+    if (!inside) {
+      const nx = Math.max(-1, Math.min(1, dx / 280));
+      const ny = Math.max(-1, Math.min(1, dy / 360));
+      motion.setFlowPointer(nx, ny);
+    }
+    const act = motion.getAction?.();
+    if (now >= nextFacingAt && Math.abs(dx) > 130 && FACING_FOLLOW_ACTIONS.has(act)) {
+      const want = dx < 0 ? "left" : "right";
+      if (want !== motion.getFacing?.()) {
+        motion.setFacing(want);
+        nextFacingAt = now + 1800;
+      }
+    }
+  } catch {
+    /* 光标拿不到就跳过这一轮 */
   }
 }
 
@@ -2024,6 +2469,21 @@ async function boot() {
   // 直播感引擎：碎碎念 / 注视 / 去留观察（启动后先安静一会儿）
   window.petApi?.onSystemEvent?.((type) => streamPresence?.noteSystemEvent(type));
   streamPresence?.start();
+
+  // 主进程物理事件：落地 / 走到边 / 撞墙（拖拽抛掷后的落地反馈）
+  window.petApi?.onMotionEvent?.((ev) => {
+    if (!ev || typeof ev !== "object") return;
+    if (ev.type === "land") {
+      onLanded(ev);
+    } else if (ev.type === "walk-end") {
+      wander.noteWalkEnd?.(ev.reason);
+    }
+  });
+
+  // 光标追踪：视线 / 朝向跟着桌面上的鼠标（她一直留意着你）
+  lastCursorMoveAt = Date.now();
+  nextGazeAt = Date.now() + 32_000 + Math.random() * 26_000;
+  cursorPollTimer = setInterval(() => void pollCursor(), CURSOR_POLL_MS);
 
   // 情绪空闲漂移：没有互动时她的心情也在慢慢变化
   setInterval(() => {

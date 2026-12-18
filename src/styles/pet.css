@@ -212,6 +212,8 @@
   height: 100%;
   object-fit: contain;
   object-position: center bottom;
+  /* 呼吸 / 3D 转动都以脚底为轴，人物像站在桌面上而不是悬在框里 */
+  transform-origin: 50% 100%;
   pointer-events: none;
   user-select: none;
   /* Hidden hard: opacity+visibility, zero transition — pink outline
@@ -379,9 +381,29 @@
   animation: body-drag 0.9s ease-in-out infinite;
 }
 
+/* 背过身（背面立绘）：动作几乎全靠 Flow 层的呼吸 / 摆动，这里只给一点重心起伏 */
+.act-back .pet-body {
+  animation: body-breathe 4.2s ease-in-out infinite;
+}
+
+.act-back .pet-shadow {
+  transform: translateX(-50%) scaleX(0.92);
+  opacity: 0.9;
+}
+
 .act-drag .pet-shadow {
   opacity: 0.25;
   transform: translateX(-50%) scaleX(0.7);
+}
+
+/* 被抛起 / 空中下落：影子缩小变淡，像离地悬空 */
+.pet-actor.is-airborne .pet-shadow {
+  transform: translateX(-50%) scale(0.48);
+  opacity: 0.26;
+}
+
+.pet-actor.is-airborne .pet-body {
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.26));
 }
 
 /* Subtle star dust near character */

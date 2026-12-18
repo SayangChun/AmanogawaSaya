@@ -231,7 +231,10 @@ export function createMotionController(deps = {}) {
   let flowSpeed = 1;
   /** 鼠标相对她的归一化方向（-1..1；null = 不在窗口） */
   let flowPointerX = null;
+  /** 光标垂直方向（-1 上 .. 1 下；null = 未知） */
+  let flowPointerY = null;
   let flowPointerCur = 0;
+  let flowPointerYCur = 0;
   /** 拖拽惯性倾斜目标（-1..1，来自拖拽瞬时速度） */
   let flowLeanTarget = 0;
   let flowLeanCur = 0;
@@ -243,25 +246,55 @@ export function createMotionController(deps = {}) {
     wave: 1.1, stretch: 1.2, hop: 1.3, bounce: 1.3, celebrate: 1.3,
     alert: 1.1, shy: 0.75, coat: 0.9, yawn: 0.9, greet: 1.1, walk: 1,
     sit: 0.55, crouch: 0.55, rest: 0.5, lie: 0.3, prone: 0.3,
-    sleep: 0.22, drag: 0.5,
+    sleep: 0.22, drag: 0.5, back: 0.9,
   };
+
+  /**
+   * 伪 3D 转身（正/背面切换）：立绘绕脚底竖轴扫过侧棱（±90°），
+   * 在几乎不可见的侧棱处硬切到目标立绘 —— 看起来像她真的转过身去。
+   * @type {null | {
+   *   target: string, dir: 1|-1, dur: number, t0: number, swapped: boolean, swapSeq: number,
+   *   holdMs?: number|null, endless: boolean, onDone: (() => void)|null
+   * }}
+   */
+  let turnAnim = null;
+  /** 每次立绘硬切提交 +1（转身在侧棱处等它，确认目标立绘真的显示出来了） */
+  let frameCommitSeq = 0;
 
   function applyFlowTransform() {
     if (!layerA || !layerB) return;
     // 两个 sprite 层同步（同一时刻只有一层可见，但切换时保持连续）
+    // perspective + rotateY/X：立绘随光标轻微转动，像侧过身 / 抬头看你（伪 3D 立体感）
     const t =
-      "translate3d(" +
+      "perspective(760px) translate3d(" +
       flowState.x.toFixed(2) +
       "px, " +
       flowState.y.toFixed(2) +
-      "px, 0) rotate(" +
+      "px, 0) rotateY(" +
+      flowState.ry.toFixed(2) +
+      "deg) rotateX(" +
+      flowState.rx.toFixed(2) +
+      "deg) rotate(" +
       flowState.rot.toFixed(3) +
-      "deg)";
+      "deg) scaleY(" +
+      flowState.scaleY.toFixed(4) +
+      ")";
     if (layerA.style.transform !== t) layerA.style.transform = t;
     if (layerB.style.transform !== t) layerB.style.transform = t;
   }
 
-  const flowState = { rot: 0, x: 0, y: 0 };
+  const flowState = { rot: 0, x: 0, y: 0, scaleY: 1, ry: 0, rx: 0 };
+
+  /** 各动作的呼吸幅度（躺/睡更明显，活跃动作更弱） */
+  const FLOW_BREATH_AMP = {
+    idle: 1, breathe: 1.25, sway: 1, look: 1, smile: 1, nod: 0.8,
+    calm: 1.1, soft: 1.1, think: 0.9, peek: 0.8, giggle: 0.7, talk: 0.9,
+    wave: 0.8, stretch: 0.7, hop: 0.5, bounce: 0.5, celebrate: 0.5,
+    alert: 0.7, shy: 1.1, coat: 1, yawn: 1.2, greet: 0.9, walk: 0.7,
+    sit: 0.85, crouch: 0.85, rest: 0.9, lie: 1.3, prone: 1.3,
+    sleep: 1.5, drag: 0.3, back: 1.2,
+  };
+  let flowBreathAmp = 1;
 
   function flowTick() {
     if (!enabled) {
@@ -280,15 +313,68 @@ export function createMotionController(deps = {}) {
       Math.sin(flowT * 1.07 + 5.0) * 0.6 +
       Math.sin(flowT * 0.29 + 1.9) * 0.4;
 
+    // 呼吸：两层慢波叠加（约 4.8s 一个周期，慢波让它不精确重复）。
+    // 身体沿脚底轻微伸缩 + 上下起伏 —— 哪怕同一帧停着，人也在呼吸。
+    const breath =
+      Math.sin(flowT * 0.52) * 0.62 + Math.sin(flowT * 0.19 + 2.1) * 0.38;
+
     // 视线跟随：平滑趋近鼠标方向（她"看向你"的微位移）
     const target = flowPointerX == null ? 0 : flowPointerX;
     flowPointerCur += (target - flowPointerCur) * 0.045;
+    const targetY = flowPointerY == null ? 0 : flowPointerY;
+    flowPointerYCur += (targetY - flowPointerYCur) * 0.045;
     // 拖拽惯性：身体朝移动方向倾斜，松手回弹
     flowLeanCur += (flowLeanTarget - flowLeanCur) * 0.12;
 
+    // —— 伪 3D 转身：0→±90° 把当前立绘转走，侧棱处硬切，目标立绘 ±90°→0 转回来 ——
+    let turnDeg = 0;
+    if (turnAnim) {
+      const nowMs = performance.now();
+      let p = (nowMs - turnAnim.t0) / turnAnim.dur;
+      if (p >= 0.5) {
+        if (!turnAnim.swapped) {
+          const t = turnAnim;
+          t.swapped = true;
+          t.swapSeq = frameCommitSeq;
+          play(t.target, {
+            force: true,
+            fromTurn: true,
+            endless: t.endless,
+            holdMs: t.endless ? null : t.holdMs,
+          });
+        }
+        // 目标立绘还没提交显示（首次解码慢）→ 停在侧棱等它，别让旧图再打开
+        if (frameCommitSeq === turnAnim.swapSeq) {
+          turnAnim.t0 = nowMs - 0.5 * turnAnim.dur;
+          p = 0.5;
+        }
+      }
+      if (p < 0.5) {
+        turnDeg = -turnAnim.dir * 90 * (p / 0.5);
+      } else if (p < 1) {
+        const q = (p - 0.5) / 0.5;
+        turnDeg = turnAnim.dir * 90 * (1 - q);
+      } else {
+        const done = turnAnim.onDone;
+        turnAnim = null;
+        turnDeg = 0;
+        if (done) {
+          try {
+            done();
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+
     flowState.rot = n1 * 0.85 * flowAmp + flowLeanCur * 3.2;
     flowState.x = n2 * 1.5 * flowAmp + flowPointerCur * 1.8;
-    flowState.y = n3 * 1.0 * flowAmp;
+    flowState.y = n3 * 1.0 * flowAmp - breath * 0.7 * flowBreathAmp;
+    flowState.scaleY = 1 + breath * 0.008 * flowBreathAmp;
+    // 立体转动：光标在右边 → 身体微微朝右转（右侧远离，像转头看你）
+    flowState.ry = flowPointerCur * 7.5 * (0.6 + 0.4 * flowAmp) + turnDeg;
+    flowState.rx = -flowPointerYCur * 3.2 * (0.6 + 0.4 * flowAmp);
     applyFlowTransform();
     flowRaf = requestAnimationFrame(flowTick);
   }
@@ -307,6 +393,7 @@ export function createMotionController(deps = {}) {
   /** 动作切换 → 摆动强度与节奏随情绪/动作变化 */
   function updateFlowForAction(actionId) {
     flowAmp = FLOW_ACTION_AMP[actionId] ?? 1;
+    flowBreathAmp = FLOW_BREATH_AMP[actionId] ?? 1;
     try {
       const m = typeof getMood === "function" ? getMood() : null;
       const e = m && Number.isFinite(m.energy) ? m.energy : 55;
@@ -316,11 +403,18 @@ export function createMotionController(deps = {}) {
     }
   }
 
-  /** @param {number | null} nx 鼠标相对她的归一化方向（-1..1，null 离开窗口） */
-  function setFlowPointer(nx) {
+  /**
+   * @param {number | null} nx 鼠标相对她的归一化方向（-1..1，null 离开窗口）
+   * @param {number | null} [ny] 垂直方向（-1 上 .. 1 下）
+   */
+  function setFlowPointer(nx, ny = null) {
     flowPointerX =
       typeof nx === "number" && Number.isFinite(nx)
         ? Math.max(-1, Math.min(1, nx))
+        : null;
+    flowPointerY =
+      typeof ny === "number" && Number.isFinite(ny)
+        ? Math.max(-1, Math.min(1, ny))
         : null;
   }
 
@@ -445,7 +539,7 @@ export function createMotionController(deps = {}) {
       play(Math.random() < 0.35 ? "breathe" : "sleep", { fromIdle: true });
       return;
     }
-    if (currentAction === "drag") {
+    if (currentAction === "drag" || currentAction === "back") {
       scheduleIdle();
       return;
     }
@@ -464,7 +558,7 @@ export function createMotionController(deps = {}) {
         scheduleIdle();
         return;
       }
-      if (currentAction === "sleep" || currentAction === "drag") {
+      if (currentAction === "sleep" || currentAction === "drag" || currentAction === "back") {
         scheduleIdle();
         return;
       }
@@ -533,9 +627,9 @@ export function createMotionController(deps = {}) {
   function scheduleIdle() {
     clearIdleTimer();
     if (!enabled) return;
-    // VPet 式节奏：小动作频繁发生（1.1–3.7s 一次），不再一张图停半分钟。
+    // 节奏：动作之间给 idle 留出呼吸感（2.4–6.6s 一次），不再 1 秒多就硬切一次。
     // 困倦 / 深夜时动作自然放缓——「累了动作变慢」而不是匀速播放。
-    let wait = 1100 + Math.random() * 2600;
+    let wait = 2400 + Math.random() * 4200;
     try {
       const mood = typeof getMood === "function" ? getMood() : null;
       if (mood && Number.isFinite(mood.energy) && mood.energy < 30) wait *= 1.7;
@@ -629,6 +723,7 @@ export function createMotionController(deps = {}) {
       front.classList.remove("is-visible");
       back.classList.add("is-visible");
       frontIsA = !frontIsA;
+      frameCommitSeq += 1;
     };
 
     if (back.src === abs && back.complete && back.naturalWidth > 0) {
@@ -725,10 +820,16 @@ export function createMotionController(deps = {}) {
     if (next === paused) return;
     paused = next;
     if (paused) {
-      savedBeforePause = currentAction === "drag" ? savedBeforePause : currentAction;
+      savedBeforePause =
+        currentAction === "drag" || currentAction === "back" ? "idle" : currentAction;
       clearIdleTimer();
       clearChain();
-      play("drag", { force: true });
+      if (currentAction === "back") {
+        // 被拎起来：快速转回正面，不要背对着被拖走
+        turnTo("drag", { dur: 240, endless: true });
+      } else {
+        play("drag", { force: true });
+      }
     } else if (opts.skipResume) {
       // Caller owns the next play (drag-end settle). Do not scheduleIdle here —
       // play() will re-arm the idle pool.
@@ -742,6 +843,40 @@ export function createMotionController(deps = {}) {
     }
   }
 
+  /** 取消进行中的转身（外部动作接管时调用） */
+  function cancelTurn() {
+    turnAnim = null;
+  }
+
+  /**
+   * 伪 3D 转身：沿脚底竖轴转过侧棱，在 90° 处硬切到目标动作的立绘。
+   * dir=1 经过她的左侧（背面立绘的回头方向），dir=-1 经过右侧。
+   * @param {ActionId} target 目标动作（"back" 或正面动作）
+   * @param {{ dir?: 1|-1, dur?: number, holdMs?: number|null, endless?: boolean, onDone?: () => void }} [opts]
+   * @returns {boolean}
+   */
+  function turnTo(target, opts = {}) {
+    if (!actor || !layerA || !layerB) return false;
+    const resolved = ACTIONS[target] ? target : "idle";
+    if (currentAction === resolved && !turnAnim) return false;
+    turnAnim = {
+      target: resolved,
+      dir: opts.dir === -1 ? -1 : 1,
+      dur: Math.max(160, Number(opts.dur) || 520),
+      t0: performance.now(),
+      swapped: false,
+      swapSeq: 0,
+      holdMs: opts.holdMs,
+      endless: Boolean(opts.endless),
+      onDone: typeof opts.onDone === "function" ? opts.onDone : null,
+    };
+    return true;
+  }
+
+  function isTurning() {
+    return Boolean(turnAnim);
+  }
+
   /**
    * @param {ActionId} actionId
    * @param {{
@@ -750,10 +885,13 @@ export function createMotionController(deps = {}) {
    *   holdMs?: number|null,
    *   chainStep?: boolean,
    *   endless?: boolean,
+   *   fromTurn?: boolean,
    * }} [opts]
    */
   function play(actionId, opts = {}) {
     if (!actor) return;
+    // 外部动作打断进行中的转身：直接落到目标动作（避免停在半转角度）
+    if (turnAnim && !opts.fromTurn) cancelTurn();
     if (paused && opts.fromIdle && actionId !== "drag") {
       scheduleIdle();
       return;
@@ -1011,6 +1149,7 @@ export function createMotionController(deps = {}) {
   function detach() {
     enabled = false;
     stopFlow();
+    cancelTurn();
     clearActionTimer();
     clearIdleTimer();
     clearFrameTimer();
@@ -1103,6 +1242,8 @@ export function createMotionController(deps = {}) {
     setFacing,
     setFlowPointer,
     setDragLean,
+    turnTo,
+    isTurning,
     getFacing,
     getAction,
     getBehaviorId,

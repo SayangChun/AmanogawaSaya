@@ -85,6 +85,14 @@ export const SCENE_BIAS = {
 
   // —— 互动 ——
   tap: { groups: { active: 1.7, warm: 1.2 }, pace: 0.9 },
+  /** 摸头（点击头部）：先害羞再软下来 */
+  pat: { groups: { shy: 1.9, warm: 1.5, active: 0.35, observe: 0.7 }, pace: 1.15 },
+  /** 挠到腿/脚：躲闪 + 忍不住笑 */
+  tickle: { groups: { active: 1.6, warm: 1.2, shy: 0.9 }, pace: 0.85 },
+  /** 落地缓冲：轻放 → 轻轻站定 */
+  landSoft: { restrictTo: ["soft", "calm", "nod"], pace: 0.8 },
+  /** 重摔落地：惊一下 / 蹲一下缓过来 */
+  landHard: { restrictTo: ["alert", "crouch", "soft"], pace: 1.0 },
   talk: { mustInclude: ["talk"], groups: { observe: 1.2 } },
   praise: { groups: { shy: 2.5, warm: 0.6 }, pace: 1.25 },
   hide: { groups: { calm: 1.3 }, mustInclude: ["nod"] },
@@ -294,17 +302,41 @@ export function jitterHold(baseMs, ratio = 0.25, rng = Math.random) {
 }
 
 /**
- * 主步的默认停留时长基准（VPet 式短促：动作一个接一个，不钉在原地）。
- * 低位姿态略久，但远短于旧值（9s → 3.4s），长停由「困倦调制」按需放大。
+ * 动作自身的帧播放时长（ms）：frames / fps。没有 catalog 时返回 0。
+ * holdMs 至少要覆盖它，否则动作播到一半就被硬切走 —— 看起来像卡住的 PPT。
  * @param {string} action
+ * @param {ImprovCtx} ctx
  * @returns {number}
  */
-function mainHoldBase(action) {
-  if (IMPROV_GROUPS.low.includes(action)) return 3400;
-  if (IMPROV_GROUPS.sleepy.includes(action)) return 2800;
-  if (IMPROV_GROUPS.active.includes(action)) return 1600;
-  if (action === "shy" || action === "celebrate") return 1800;
-  return 1900;
+function naturalFrameMs(action, ctx) {
+  const catalog = ctx.catalog;
+  if (!catalog || Array.isArray(catalog) || catalog instanceof Set) return 0;
+  const def = catalog[action];
+  if (!def) return 0;
+  const frames = Array.isArray(def.frames) ? def.frames.length : 0;
+  const fps = Number(def.fps) || 0;
+  if (!frames || !fps) return 0;
+  return (frames / fps) * 1000;
+}
+
+/**
+ * 主步的默认停留时长基准（VPet 式短促：动作一个接一个，不钉在原地）。
+ * 低位姿态略久，但远短于旧值（9s → 3.4s），长停由「困倦调制」按需放大。
+ * 同时保证不短于该动作帧序列本身的播放时长（+ 一点收尾停顿）。
+ * @param {string} action
+ * @param {ImprovCtx} ctx
+ * @returns {number}
+ */
+function mainHoldBase(action, ctx) {
+  let base;
+  if (IMPROV_GROUPS.low.includes(action)) base = 3400;
+  else if (IMPROV_GROUPS.sleepy.includes(action)) base = 2800;
+  else if (IMPROV_GROUPS.active.includes(action)) base = 1600;
+  else if (action === "shy" || action === "celebrate") base = 1800;
+  else base = 1900;
+  const natural = naturalFrameMs(action, ctx);
+  if (natural > 0) base = Math.max(base, natural + 320);
+  return base;
 }
 
 /**
@@ -351,14 +383,14 @@ export function improvChain(ctx = {}) {
   let tail = null;
   if (restricted) {
     if (rng() < 0.5) tail = pickFrom(TAILS, ctx);
-  } else if (roll < 0.38) {
-    // 单步
-  } else if (roll < 0.66) {
+  } else if (roll < 0.5) {
+    // 单步：一个完整动作 + 一点停留，干净利落
+  } else if (roll < 0.82) {
     // 双步：起+主 或 主+尾
     if (rng() < 0.5) opener = pickFrom(OPENERS, ctx);
     else tail = pickFrom(TAILS, ctx);
   } else {
-    // 三步（VPet 式连招：小动作更爱连着来）
+    // 三步（少数：小动作连招）
     opener = pickFrom(OPENERS, ctx);
     tail = pickFrom(TAILS, ctx);
   }
@@ -366,14 +398,19 @@ export function improvChain(ctx = {}) {
   /** @type {ChainStep[]} */
   const chain = [];
   if (opener) {
-    chain.push({ action: opener, holdMs: jitterHold(1100 * pace * holdMod, 0.3, rng) });
+    // 开场步允许短一点（它只是过渡），但也不要在半截被切走
+    const natural = naturalFrameMs(opener, ctx);
+    const openBase = natural > 0 ? Math.max(900, Math.min(2200, natural + 180)) : 1100;
+    chain.push({ action: opener, holdMs: jitterHold(openBase * pace * holdMod, 0.25, rng) });
   }
   chain.push({
     action: main,
-    holdMs: jitterHold(mainHoldBase(main) * pace * holdMod, 0.3, rng),
+    holdMs: jitterHold(mainHoldBase(main, ctx) * pace * holdMod, 0.25, rng),
   });
   if (tail) {
-    chain.push({ action: tail, holdMs: jitterHold(1400 * pace * holdMod, 0.3, rng) });
+    const natural = naturalFrameMs(tail, ctx);
+    const tailBase = natural > 0 ? Math.max(1100, Math.min(2500, natural + 180)) : 1400;
+    chain.push({ action: tail, holdMs: jitterHold(tailBase * pace * holdMod, 0.25, rng) });
   }
 
   // 微插入：22% 概率在链中随机位置插一帧小动作（仅多步链）

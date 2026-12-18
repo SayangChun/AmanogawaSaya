@@ -400,6 +400,15 @@ export const ANIM_MANIFEST = {
       "loop": false,
       "duration": 14000,
       "holdLast": true
+    },
+    "back": {
+      "frames": [
+        "./assets/animations/back/00.png"
+      ],
+      "fps": 1,
+      "loop": true,
+      "duration": null,
+      "holdLast": false
     }
   }
 };

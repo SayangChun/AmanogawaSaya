@@ -51,6 +51,12 @@ const BUCKET_BASE = {
  */
 export const MOOD_PULSES = {
   tap: { joy: 10, energy: 4, shyness: 3 },
+  pat: { shyness: 10, joy: 8, calm: 5 },
+  tickle: { joy: 12, shyness: 6, energy: 6 },
+  landHard: { shyness: 5, joy: -3, energy: -4 },
+  turnAway: { shyness: 10, calm: 2, joy: -1 },
+  gazeAway: { calm: 8, missing: 3, shyness: 2 },
+  turnBack: { joy: 5, calm: 2 },
   praise: { shyness: 24, joy: 12, calm: 4 },
   pokeRapid: { shyness: 12, energy: 12, joy: 5 },
   dragDizzy: { shyness: 8, calm: -6, energy: 5, joy: 3 },

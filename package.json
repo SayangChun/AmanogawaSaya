@@ -7,7 +7,7 @@
   "scripts": {
     "start": "electron .",
     "dev": "electron .",
-    "test": "node scripts/test-engine.mjs && node scripts/test-stream-presence.mjs"
+    "test": "node scripts/test-engine.mjs && node scripts/test-stream-presence.mjs && node scripts/test-window-motion.mjs && node scripts/test-back-scenes.mjs"
   },
   "dependencies": {
     "electron": "^43.1.0"
