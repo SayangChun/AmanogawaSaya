@@ -29,6 +29,14 @@ import {
   improvChain,
   SCENE_BIAS,
 } from "./motion-improv.js";
+import {
+  createSpring,
+  stepSpring,
+  kickSpring,
+  transitionImpulse,
+  SPRING_CONFIG,
+  SHIFT_SPRING_CONFIG,
+} from "./motion-flow.js";
 
 /** @typedef {string} ActionId */
 
@@ -84,23 +92,30 @@ const IDLE_MICRO_POOL = [
   "peek",
   "think",
   "giggle",
+  "hum",
+  "fidget",
+  "stargaze",
 ];
 
 /** 闲置姿态动作（低频：累了才换姿势，交给情绪权重决定） */
-const IDLE_POSE_POOL = ["stretch", "sit", "crouch", "lie", "prone", "yawn", "wave"];
+const IDLE_POSE_POOL = ["stretch", "sit", "crouch", "lie", "prone", "yawn", "wave", "cheer", "doze"];
 
 /**
- * 非合成路径的单动作选择：微动作为主（~78%），姿态偶尔。
+ * 非合成路径的单动作选择：微动作为主（~82%），姿态偶尔。
+ * @param {string|null} [avoid] 尽量不连着播同一个动作
  * @returns {string}
  */
-function pickIdleAction() {
-  return Math.random() < 0.78
-    ? IDLE_MICRO_POOL[Math.floor(Math.random() * IDLE_MICRO_POOL.length)]
-    : IDLE_POSE_POOL[Math.floor(Math.random() * IDLE_POSE_POOL.length)];
+function pickIdleAction(avoid = null) {
+  const pool = Math.random() < 0.82 ? IDLE_MICRO_POOL : IDLE_POSE_POOL;
+  for (let i = 0; i < 4; i++) {
+    const pick = pool[Math.floor(Math.random() * pool.length)];
+    if (pick !== avoid) return pick;
+  }
+  return pool[0];
 }
 
 /** 偶发「微序列」概率：连播小动作（走即兴合成） */
-const IDLE_FIDGET_CHANCE = 0.72;
+const IDLE_FIDGET_CHANCE = 0.9;
 
 /** 兼容旧调用：行为 → 代表动作（首步） */
 function actionForScene(scene) {
@@ -228,6 +243,7 @@ export function createMotionController(deps = {}) {
   let flowRaf = 0;
   let flowT = Math.random() * 100;
   let flowAmp = 1;
+  let flowAmpTarget = 1;
   let flowSpeed = 1;
   /** 鼠标相对她的归一化方向（-1..1；null = 不在窗口） */
   let flowPointerX = null;
@@ -238,6 +254,14 @@ export function createMotionController(deps = {}) {
   /** 拖拽惯性倾斜目标（-1..1，来自拖拽瞬时速度） */
   let flowLeanTarget = 0;
   let flowLeanCur = 0;
+  /** 动作切换的压缩/回弹弹簧（作用在 scaleY 上，把硬切盖成「身体动了一下」） */
+  const flowSpring = createSpring();
+  /** 重心左右转移弹簧（-1..1，站着的人不自觉地把重量挪到另一条腿） */
+  const flowShift = createSpring();
+  let flowShiftNextAt = 0;
+  let flowLastT = 0;
+  /** 自主视线漂移的独立时钟（鼠标不动时她也会慢慢看看这看看那） */
+  let flowGazeT = Math.random() * 50;
 
   /** 各动作的摆动强度（睡/躺几乎静止，活跃动作摆幅大） */
   const FLOW_ACTION_AMP = {
@@ -247,6 +271,7 @@ export function createMotionController(deps = {}) {
     alert: 1.1, shy: 0.75, coat: 0.9, yawn: 0.9, greet: 1.1, walk: 1,
     sit: 0.55, crouch: 0.55, rest: 0.5, lie: 0.3, prone: 0.3,
     sleep: 0.22, drag: 0.5, back: 0.9,
+    stargaze: 0.9, hum: 1.15, fidget: 1.3, cheer: 1.3, doze: 0.6,
   };
 
   /**
@@ -276,14 +301,16 @@ export function createMotionController(deps = {}) {
       flowState.rx.toFixed(2) +
       "deg) rotate(" +
       flowState.rot.toFixed(3) +
-      "deg) scaleY(" +
+      "deg) scaleX(" +
+      flowState.scaleX.toFixed(4) +
+      ") scaleY(" +
       flowState.scaleY.toFixed(4) +
       ")";
     if (layerA.style.transform !== t) layerA.style.transform = t;
     if (layerB.style.transform !== t) layerB.style.transform = t;
   }
 
-  const flowState = { rot: 0, x: 0, y: 0, scaleY: 1, ry: 0, rx: 0 };
+  const flowState = { rot: 0, x: 0, y: 0, scaleX: 1, scaleY: 1, ry: 0, rx: 0 };
 
   /** 各动作的呼吸幅度（躺/睡更明显，活跃动作更弱） */
   const FLOW_BREATH_AMP = {
@@ -293,15 +320,26 @@ export function createMotionController(deps = {}) {
     alert: 0.7, shy: 1.1, coat: 1, yawn: 1.2, greet: 0.9, walk: 0.7,
     sit: 0.85, crouch: 0.85, rest: 0.9, lie: 1.3, prone: 1.3,
     sleep: 1.5, drag: 0.3, back: 1.2,
+    stargaze: 1.1, hum: 1, fidget: 0.9, cheer: 0.6, doze: 1.3,
   };
   let flowBreathAmp = 1;
+  let flowBreathAmpTarget = 1;
 
   function flowTick() {
     if (!enabled) {
       flowRaf = 0;
       return;
     }
-    flowT += (1 / 60) * flowSpeed;
+    const nowMs = performance.now();
+    const dt = flowLastT
+      ? Math.min(0.05, Math.max(0.008, (nowMs - flowLastT) / 1000))
+      : 1 / 60;
+    flowLastT = nowMs;
+    flowT += dt * flowSpeed;
+    flowGazeT += dt;
+    // 摆幅 / 呼吸幅度平滑过渡：动作切换时不会突然从大摆幅跳成小摆幅
+    flowAmp += (flowAmpTarget - flowAmp) * Math.min(1, dt * 2.5);
+    flowBreathAmp += (flowBreathAmpTarget - flowBreathAmp) * Math.min(1, dt * 2.0);
     const n1 =
       Math.sin(flowT * 0.9) * 0.55 +
       Math.sin(flowT * 1.73 + 1.3) * 0.3 +
@@ -313,23 +351,42 @@ export function createMotionController(deps = {}) {
       Math.sin(flowT * 1.07 + 5.0) * 0.6 +
       Math.sin(flowT * 0.29 + 1.9) * 0.4;
 
-    // 呼吸：两层慢波叠加（约 4.8s 一个周期，慢波让它不精确重复）。
-    // 身体沿脚底轻微伸缩 + 上下起伏 —— 哪怕同一帧停着，人也在呼吸。
+    // 呼吸：两层慢波叠加（慢波让它不精确重复）。
+    // 吸气时纵向拉长 + 横向微收（体积守恒）—— 像胸口起伏，而不是整张图在缩放。
     const breath =
       Math.sin(flowT * 0.52) * 0.62 + Math.sin(flowT * 0.19 + 2.1) * 0.38;
+    // 重心慢波：站着的人不自觉左右换重心
+    const weightWave =
+      Math.sin(flowT * 0.27 + 0.7) * 0.6 + Math.sin(flowT * 0.11 + 3.4) * 0.4;
+
+    // 偶尔给重心一次冲量（换一条腿承重），再慢慢弹回
+    if (nowMs >= flowShiftNextAt) {
+      flowShiftNextAt = nowMs + 2600 + Math.random() * 4200;
+      if (flowAmp > 0.5 && !paused) {
+        flowShift.vel += (Math.random() < 0.5 ? -1 : 1) * (2.0 + Math.random() * 1.6);
+      }
+    }
+    stepSpring(flowShift, dt, SHIFT_SPRING_CONFIG);
+    // 动作切换的压缩 / 回弹弹簧
+    stepSpring(flowSpring, dt, SPRING_CONFIG);
+
+    // 自主视线漂移：光标停着不动时，她也会慢慢看看这看看那
+    const gazeYaw =
+      Math.sin(flowGazeT * 0.43 + 1.7) * 0.6 + Math.sin(flowGazeT * 0.17 + 4.2) * 0.4;
+    const gazePitch =
+      Math.sin(flowGazeT * 0.31 + 0.4) * 0.65 + Math.sin(flowGazeT * 0.13 + 2.8) * 0.35;
 
     // 视线跟随：平滑趋近鼠标方向（她"看向你"的微位移）
     const target = flowPointerX == null ? 0 : flowPointerX;
-    flowPointerCur += (target - flowPointerCur) * 0.045;
+    flowPointerCur += (target - flowPointerCur) * Math.min(1, dt * 3.0);
     const targetY = flowPointerY == null ? 0 : flowPointerY;
-    flowPointerYCur += (targetY - flowPointerYCur) * 0.045;
+    flowPointerYCur += (targetY - flowPointerYCur) * Math.min(1, dt * 3.0);
     // 拖拽惯性：身体朝移动方向倾斜，松手回弹
-    flowLeanCur += (flowLeanTarget - flowLeanCur) * 0.12;
+    flowLeanCur += (flowLeanTarget - flowLeanCur) * Math.min(1, dt * 7.5);
 
     // —— 伪 3D 转身：0→±90° 把当前立绘转走，侧棱处硬切，目标立绘 ±90°→0 转回来 ——
     let turnDeg = 0;
     if (turnAnim) {
-      const nowMs = performance.now();
       let p = (nowMs - turnAnim.t0) / turnAnim.dur;
       if (p >= 0.5) {
         if (!turnAnim.swapped) {
@@ -368,13 +425,22 @@ export function createMotionController(deps = {}) {
       }
     }
 
-    flowState.rot = n1 * 0.85 * flowAmp + flowLeanCur * 3.2;
-    flowState.x = n2 * 1.5 * flowAmp + flowPointerCur * 1.8;
-    flowState.y = n3 * 1.0 * flowAmp - breath * 0.7 * flowBreathAmp;
-    flowState.scaleY = 1 + breath * 0.008 * flowBreathAmp;
-    // 立体转动：光标在右边 → 身体微微朝右转（右侧远离，像转头看你）
-    flowState.ry = flowPointerCur * 7.5 * (0.6 + 0.4 * flowAmp) + turnDeg;
-    flowState.rx = -flowPointerYCur * 3.2 * (0.6 + 0.4 * flowAmp);
+    const breathScale = breath * 0.015 * flowBreathAmp;
+    const springPos = flowSpring.pos;
+    const shift = flowShift.pos;
+
+    flowState.rot =
+      n1 * 1.5 * flowAmp + flowLeanCur * 3.6 + weightWave * 0.9 * flowAmp + shift * 1.6;
+    flowState.x =
+      n2 * 2.2 * flowAmp + flowPointerCur * 2.0 + weightWave * 1.6 * flowAmp + shift * 2.6;
+    flowState.y =
+      n3 * 1.2 * flowAmp - breath * 1.2 * flowBreathAmp + Math.min(0, springPos) * 18;
+    flowState.scaleY = 1 + breathScale + springPos;
+    flowState.scaleX = 1 - breathScale * 0.55 - springPos * 0.6;
+    // 立体转动：光标在右边 → 身体微微朝右转（右侧远离，像转头看你）；叠加自主视线漂移
+    flowState.ry =
+      flowPointerCur * 8.5 * (0.6 + 0.4 * flowAmp) + gazeYaw * 4.2 * flowAmp + turnDeg;
+    flowState.rx = -flowPointerYCur * 3.4 * (0.6 + 0.4 * flowAmp) + gazePitch * 1.9 * flowAmp;
     applyFlowTransform();
     flowRaf = requestAnimationFrame(flowTick);
   }
@@ -392,8 +458,8 @@ export function createMotionController(deps = {}) {
 
   /** 动作切换 → 摆动强度与节奏随情绪/动作变化 */
   function updateFlowForAction(actionId) {
-    flowAmp = FLOW_ACTION_AMP[actionId] ?? 1;
-    flowBreathAmp = FLOW_BREATH_AMP[actionId] ?? 1;
+    flowAmpTarget = FLOW_ACTION_AMP[actionId] ?? 1;
+    flowBreathAmpTarget = FLOW_BREATH_AMP[actionId] ?? 1;
     try {
       const m = typeof getMood === "function" ? getMood() : null;
       const e = m && Number.isFinite(m.energy) ? m.energy : 55;
@@ -447,6 +513,14 @@ export function createMotionController(deps = {}) {
   let chainToken = 0;
   /** Currently playing behavior id (for UI / debug) */
   let currentBehavior = null;
+  /** 最近播过的动作（防重复：即兴合成与单动作挑选都会参考它） */
+  const recentActions = [];
+  function noteRecentAction(actionId) {
+    if (!actionId) return;
+    if (recentActions[0] === actionId) return;
+    recentActions.unshift(actionId);
+    if (recentActions.length > 4) recentActions.length = 4;
+  }
 
   function clearActionTimer() {
     if (actionTimer) {
@@ -519,6 +593,7 @@ export function createMotionController(deps = {}) {
         timeBucket: timeBucket(),
         zoneId,
         mood: getMood() || undefined,
+        recent: recentActions.slice(0, 3),
       });
       if (Array.isArray(chain) && chain.length) {
         playChain(chain, { fromIdle: true, force: false, behaviorId: "improvFidget" });
@@ -536,7 +611,14 @@ export function createMotionController(deps = {}) {
       return;
     }
     if (currentAction === "sleep") {
-      play(Math.random() < 0.35 ? "breathe" : "sleep", { fromIdle: true });
+      // 夜里睡着了也会翻身 / 迷迷糊糊动一下（不会一直定格在同一帧）
+      if (Math.random() < 0.6) {
+        const sleepyMoves = ["doze", "soft", "yawn", "calm", "nod", "stargaze", "breathe"];
+        const pick = sleepyMoves[Math.floor(Math.random() * sleepyMoves.length)];
+        play(pick, { fromIdle: true });
+      } else {
+        scheduleIdle();
+      }
       return;
     }
     if (currentAction === "drag" || currentAction === "back") {
@@ -568,6 +650,11 @@ export function createMotionController(deps = {}) {
       } else if (snap?.idleWeights) {
         zoneIdForDom = snap.zoneId || null;
         pick = pickWeightedAction(snap.idleWeights, actionCooldowns, Date.now(), ACTIONS);
+        // 尽量不连着两次选同一个动作（权重里低频动作少，容易连出同一个）
+        if (pick === currentAction) {
+          const alt = pickWeightedAction(snap.idleWeights, actionCooldowns, Date.now(), ACTIONS);
+          if (alt && alt !== pick) pick = alt;
+        }
         if (snap.facingHint && isLookishAction(pick)) {
           setFacing(snap.facingHint);
         }
@@ -577,7 +664,7 @@ export function createMotionController(deps = {}) {
     }
 
     if (!pick || pick === "idle") {
-      pick = pickIdleAction();
+      pick = pickIdleAction(currentAction);
     }
 
     stampZoneDom(zoneIdForDom);
@@ -627,9 +714,11 @@ export function createMotionController(deps = {}) {
   function scheduleIdle() {
     clearIdleTimer();
     if (!enabled) return;
-    // 节奏：动作之间给 idle 留出呼吸感（2.4–6.6s 一次），不再 1 秒多就硬切一次。
+    // 节奏：动作之间给 idle 留一小口呼吸感（1.5–4.1s 一次），不再干站好几秒。
     // 困倦 / 深夜时动作自然放缓——「累了动作变慢」而不是匀速播放。
-    let wait = 2400 + Math.random() * 4200;
+    let wait = 1500 + Math.random() * 2600;
+    // 睡着语境（夜里 tailSleep）：动作更稀疏，但也不是完全不动
+    if (actor?.dataset.context === "sleep") wait = 4200 + Math.random() * 4600;
     try {
       const mood = typeof getMood === "function" ? getMood() : null;
       if (mood && Number.isFinite(mood.energy) && mood.energy < 30) wait *= 1.7;
@@ -910,6 +999,13 @@ export function createMotionController(deps = {}) {
       clearChain();
     }
 
+    // 动作切换：给 Flow 层一个压缩 / 回弹冲量，把硬切盖成「身体动了一下」
+    const prevAction = currentAction;
+    if (prevAction !== resolvedId) {
+      const imp = transitionImpulse(prevAction, resolvedId);
+      if (imp) kickSpring(flowSpring, imp);
+    }
+    noteRecentAction(resolvedId);
     currentAction = resolvedId;
     applyCss(resolvedId);
     startFramePlayback(def);
@@ -1138,6 +1234,13 @@ export function createMotionController(deps = {}) {
     layerB.classList.remove("is-visible");
     frontIsA = true;
     lastActClass = "";
+    flowSpring.pos = 0;
+    flowSpring.vel = 0;
+    flowShift.pos = 0;
+    flowShift.vel = 0;
+    flowLastT = 0;
+    flowShiftNextAt = 0;
+    recentActions.length = 0;
     applyCss(currentAction);
     enabled = true;
     paused = false;
