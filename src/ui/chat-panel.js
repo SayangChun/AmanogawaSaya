@@ -168,11 +168,11 @@ export function createChatPanel(deps) {
       scroll.appendChild(empty);
       return;
     }
-    for (const row of rows) appendRow(row.role, row.text, { scroll: false });
+    for (const row of rows) appendRow(row.role, row.text, { autoScroll: false });
     scrollToBottom();
   }
 
-  function appendRow(role, text, { scroll = true } = {}) {
+  function appendRow(role, text, { autoScroll = true } = {}) {
     cacheEls();
     if (!scroll) return;
     const empty = scroll.querySelector(".chat-empty");
@@ -181,7 +181,7 @@ export function createChatPanel(deps) {
     div.className = `chat-msg ${role === "user" ? "user" : "saya"}`;
     div.textContent = String(text || "");
     scroll.appendChild(div);
-    if (scroll) scrollToBottom();
+    if (autoScroll) scrollToBottom();
   }
 
   function scrollToBottom() {
