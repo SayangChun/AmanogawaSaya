@@ -2,10 +2,11 @@
   "name": "amanogawa-saya",
   "private": true,
   "version": "1.0.0",
-  "description": "天之川沙夜 · 多子项目工作区（desktop-pet 桌宠 / voice-clone 声音克隆）",
+  "description": "天之川沙夜 · 多子项目工作区（desktop-pet 桌宠 / voice-clone 声音克隆 / daily-stories 日常故事）",
   "scripts": {
     "start": "npm --prefix desktop-pet start",
     "dev": "npm --prefix desktop-pet dev",
-    "test": "npm --prefix desktop-pet test"
+    "test": "npm --prefix desktop-pet test",
+    "test:stories": "python daily-stories/tests/test_export_saya_lines.py"
   }
 }
