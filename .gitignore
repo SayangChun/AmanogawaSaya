@@ -2,9 +2,11 @@ node_modules/
 dist/
 out/
 *.log
+__pycache__/
 .DS_Store
 Thumbs.db
 
-# 项目私有记忆 / 临时探针，不进版本库
+# 项目私有记忆 / 临时探针 / 语音私有素材，不进版本库
 .workbuddy-ai/
 .smoke/
+voice-clone/voice-src/

@@ -1,15 +1,11 @@
 {
-  "name": "amanogawa-saya-companion",
+  "name": "amanogawa-saya",
   "private": true,
   "version": "1.0.0",
-  "description": "天之川沙夜 · 桌面伴侣（VPet 帧动画全身 + 记忆 / 可对话）",
-  "main": "main.js",
+  "description": "天之川沙夜 · 多子项目工作区（desktop-pet 桌宠 / voice-clone 声音克隆）",
   "scripts": {
-    "start": "electron .",
-    "dev": "electron .",
-    "test": "node scripts/test-engine.mjs && node scripts/test-stream-presence.mjs && node scripts/test-window-motion.mjs && node scripts/test-back-scenes.mjs && node scripts/test-motion-liveliness.mjs"
-  },
-  "dependencies": {
-    "electron": "^43.1.0"
+    "start": "npm --prefix desktop-pet start",
+    "dev": "npm --prefix desktop-pet dev",
+    "test": "npm --prefix desktop-pet test"
   }
 }
